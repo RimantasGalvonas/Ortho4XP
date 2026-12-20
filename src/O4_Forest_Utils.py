@@ -23,11 +23,11 @@ import re
 import shutil
 import subprocess
 import time
-from collections import Counter
 
 import numpy
 import requests
 import shapely
+from PIL import Image, ImageDraw
 from shapely.geometry import box
 from shapely.geometry.polygon import orient
 
@@ -51,18 +51,23 @@ LANDCOVER = {10: 1, 95: 1, 20: 2, 90: 3}  # tree, mangrove, shrub, wetland
 TREE = 1
 
 min_area = 200.0  # m2, smaller forest patches are dropped
-simplify_max = 5.0  # m, max simplification tolerance (large patches)
+# Edge smoothing tolerance: simplify_factor * sqrt(patch area), capped at
+# simplify_max, so small groups of trees keep their shape
+simplify_factor = 0.1
+simplify_max = 15.0  # m
 road_margin = 2.0  # m, extra clearance on each side of a road corridor
 min_width = 1.0  # m, half the width of the narrowest part kept after cutting
 default_road_width = 8.0  # m, for network types whose width is unknown
-leaf_search_radius = 1000.0  # m, nearest default forest for the leaf type
+leaf_search_radius = 1000.0  # m, how far a default forest's type reaches
+mixed_band = 200.0  # m, width of the mixed strip where conifer meets broadleaf
+type_cell = 5  # WorldCover pixels per leaf type map cell (~27 x 46 m at 55N)
 max_vertices = 4000  # per polygon, bigger ones are split
 max_holes = 128  # per polygon, DSF polygons allow at most 255 windings
-# Vectorize in 1/60 degree blocks: 200 WorldCover pixels everywhere,
-# ~1.1 x 1.9 km at 55N. Each block piece gets its own leaf type.
+# Vectorize in 1/60 degree blocks (200 WorldCover pixels, ~1.1 x 1.9 km at
+# 55N): small pieces are much faster to simplify and cut than huge ones.
 blocks_per_side = 60
 
-LEAF_TYPES = ("coni", "broad", "mixed")
+LEAF_TYPES = ("coni", "broad", "mixed")  # leaf type map values 1, 2, 3
 PACK_PATTERNS = {  # matched anywhere in the folder name, case-insensitive,
     # so renamed/disabled copies (e.g. "..._DISABLED") are found as well
     "forests": r"simheaven_x-.*-7-forests",
@@ -206,32 +211,101 @@ def split_polygon(poly):
 ################################################################################
 # Raster -> polygons
 ################################################################################
-def mask_to_polygons(mask, lat, lon):
-    """Polygons (in local metres) of the 1-cells of a 1x1 degree uint8 mask.
-    Specks/pinholes below min_area are removed first, and the vectorization
-    runs block by block: a connected forest network would otherwise become
-    one polygon with millions of points and thousands of holes."""
+def dilate(mask, rx, ry):
+    """Grow a boolean mask by rx cells sideways and ry cells up/down."""
+    out = mask.copy()
+    for _ in range(rx):
+        out[:, 1:] |= out[:, :-1]
+        out[:, :-1] |= out[:, 1:]
+    for _ in range(ry):
+        out[1:] |= out[:-1]
+        out[:-1] |= out[1:]
+    return out
+
+
+def leaf_type_map(leaf, lat, n):
+    """n x n leaf type grid of the tile (values: index in LEAF_TYPES + 1):
+    the default forests painted on it, gaps filled with the nearest type
+    within leaf_search_radius, the rest with the tile's most common type, and
+    a mixed strip mixed_band wide wherever conifer meets broadleaf."""
+    if not any(leaf.values()):
+        return numpy.full((n, n), LEAF_TYPES.index("mixed") + 1, numpy.uint8)
     kx, ky = metres_per_degree(lat)
-    n = mask.shape[0]
+    img = Image.new("L", (n, n), 0)
+    draw = ImageDraw.Draw(img)
+    for v, lt in enumerate(LEAF_TYPES, 1):
+        for p in leaf[lt]:
+            for ring, fill in ((p.exterior, v), *((h, 0) for h in p.interiors)):
+                draw.polygon([(x / kx * n, (1 - y / ky) * n)
+                              for x, y in ring.coords], fill=fill)
+    types = numpy.array(img)
+    most_common = numpy.bincount(types.ravel(), minlength=4)[1:].argmax() + 1
+    # Fill the gaps (forests that are not in the default data) step by step
+    # from their neighbours, i.e. with the nearest default forest's type.
+    for _ in range(int(leaf_search_radius / (min(kx, ky) / n))):
+        for dst, src in (((slice(1, None),), (slice(None, -1),)),
+                         ((slice(None, -1),), (slice(1, None),)),
+                         ((slice(None), slice(1, None)),
+                          (slice(None), slice(None, -1))),
+                         ((slice(None), slice(None, -1)),
+                          (slice(None), slice(1, None)))):
+            empty = types[dst] == 0
+            types[dst][empty] = types[src][empty]
+        if types.all():
+            break
+    types[types == 0] = most_common
+    coni, broad = (types == LEAF_TYPES.index(lt) + 1 for lt in ("coni",
+                                                                "broad"))
+    rx = round(mixed_band / 2 / (kx / n))
+    ry = round(mixed_band / 2 / (ky / n))
+    types[dilate(coni, rx, ry) & dilate(broad, rx, ry)] = \
+        LEAF_TYPES.index("mixed") + 1
+    return types
+
+
+def forest_polygons(tree, types, lat):
+    """{leaf type: [polygons in local metres]} of the tree cells of a 1x1
+    degree mask, split along the leaf type grid. Specks/pinholes below
+    min_area are removed first, and the vectorization runs block by block:
+    a connected forest network would otherwise become one polygon with
+    millions of points and thousands of holes."""
+    kx, ky = metres_per_degree(lat)
+    n = tree.shape[0]
     sieve_px = max(2, int(math.ceil(min_area / ((kx / n) * (ky / n)))))
     mem = gdal.GetDriverByName("MEM")
     ds = mem.Create("", n, n, 1, gdal.GDT_Byte)
-    ds.GetRasterBand(1).WriteArray(mask)
+    ds.GetRasterBand(1).WriteArray(tree)
     gdal.SieveFilter(ds.GetRasterBand(1), None, ds.GetRasterBand(1),
                      sieve_px, 8)
-    mask = ds.GetRasterBand(1).ReadAsArray()
+    labels = ds.GetRasterBand(1).ReadAsArray()
     ds = None
+    # Scale the leaf type grid up to the mask with smooth interpolation (per
+    # type, then the strongest wins): type borders become smooth curves that
+    # the simplification below flattens, instead of coarse staircases.
+    best = winner = None
+    for v in range(1, len(LEAF_TYPES) + 1):
+        share = numpy.asarray(Image.fromarray(
+            (types == v).astype(numpy.uint8) * 255).resize((n, n),
+                                                           Image.BILINEAR))
+        if best is None:
+            best, winner = share.copy(), numpy.full((n, n), v, numpy.uint8)
+        else:
+            stronger = share > best
+            winner[stronger] = v
+            best[stronger] = share[stronger]
+    labels *= winner
+    del best, winner, share
     # GDAL >= 3.11 has vector support in "MEM", older versions use "Memory"
     vdrv = ogr.GetDriverByName("MEM")
     if vdrv is None or not vdrv.GetMetadataItem("DCAP_VECTOR"):
         vdrv = ogr.GetDriverByName("Memory")
     bsize = -(-n // blocks_per_side)
-    wkbs = []
+    wkbs, values = [], []
     for by in range(0, n, bsize):
         for bx in range(0, n, bsize):
             if UI.red_flag:
-                return []
-            sub = mask[by:by + bsize, bx:bx + bsize]
+                return {}
+            sub = labels[by:by + bsize, bx:bx + bsize]
             if not sub.any():
                 continue
             bds = mem.Create("", sub.shape[1], sub.shape[0], 1, gdal.GDT_Byte)
@@ -244,17 +318,20 @@ def mask_to_polygons(mask, lat, lon):
             layer = vds.CreateLayer("", geom_type=ogr.wkbPolygon)
             layer.CreateField(ogr.FieldDefn("v", ogr.OFTInteger))
             gdal.Polygonize(band, band, layer, 0, [])
-            wkbs += [bytes(f.GetGeometryRef().ExportToWkb()) for f in layer]
+            for feat in layer:
+                wkbs.append(bytes(feat.GetGeometryRef().ExportToWkb()))
+                values.append(feat.GetField(0))
             vds = bds = None
-    if not wkbs:
-        return []
     polys = shapely.from_wkb(wkbs)
-    # Smooth the pixel staircase. The tolerance grows with the patch size, so
-    # small groups of trees keep their shape.
-    tol = numpy.clip(0.05 * numpy.sqrt(shapely.area(polys)), 1.0, simplify_max)
+    # Smooth the pixel staircase
+    tol = numpy.clip(simplify_factor * numpy.sqrt(shapely.area(polys)), 1.0,
+                     simplify_max)
     polys = shapely.make_valid(
         shapely.simplify(polys, tol, preserve_topology=True))
-    return [p for g in polys for p in polygons_of(g)]
+    out = {lt: [] for lt in LEAF_TYPES}
+    for g, v in zip(polys, values):
+        out[LEAF_TYPES[v - 1]] += polygons_of(g)
+    return out
 
 
 ################################################################################
@@ -454,28 +531,6 @@ def cut_corridors(polys, corridors):
     return out + [p for g in cut for p in polygons_of(g)]
 
 
-def assign_leaf_types(polys, leaf):
-    """Leaf type of each polygon: that of the default forest under a point
-    inside it, else of the nearest one within leaf_search_radius, else the
-    tile's most common one (by area), else mixed."""
-    if not any(leaf.values()):
-        return ["mixed"] * len(polys)
-    ref = shapely.make_valid([p for lt in LEAF_TYPES for p in leaf[lt]])
-    ref_type = [lt for lt in LEAF_TYPES for _ in leaf[lt]]
-    tile_type = max(LEAF_TYPES, key=lambda lt: sum(p.area for p in leaf[lt]))
-    types = [None] * len(polys)
-    tree = shapely.STRtree(ref)
-    pts = shapely.point_on_surface(polys)
-    for i, j in zip(*tree.query(pts, predicate="within")):
-        types[i] = ref_type[j]
-    todo = [i for i, t in enumerate(types) if t is None]
-    if todo:
-        for i, j in zip(*tree.query_nearest(pts[todo],
-                                             max_distance=leaf_search_radius)):
-            types[todo[i]] = ref_type[j]
-    return [t or tile_type for t in types]
-
-
 def forest_def_names(leaf_defs, has_veglib):
     """POLYGON_DEF name for each leaf type."""
     if has_veglib:
@@ -509,14 +564,15 @@ def write_dsf(lat, lon, layers):
             f.write("POLYGON_DEF " + name + "\n")
         for idx, (_, polys) in enumerate(layers):
             for p in polys:
-                f.write("BEGIN_POLYGON {} 255 2\n".format(idx))
+                text = ["BEGIN_POLYGON %d 255 2\n" % idx]
                 for ring in (p.exterior, *p.interiors):
-                    f.write("BEGIN_WINDING\n")
                     # DSF windings are not closed: skip the repeated point
-                    for x, y in ring.coords[:-1]:
-                        f.write("POLYGON_POINT {:.9f} {:.9f}\n".format(x, y))
-                    f.write("END_WINDING\n")
-                f.write("END_POLYGON\n")
+                    text.append("BEGIN_WINDING\n" + "".join(
+                        "POLYGON_POINT %.9f %.9f\n" % xy for xy in map(
+                            tuple, shapely.get_coordinates(ring)[:-1]))
+                        + "END_WINDING\n")
+                text.append("END_POLYGON\n")
+                f.write("".join(text))
     r = subprocess.run([OVL.dsftool_cmd.strip(), "-text2dsf", base + ".txt",
                         base + ".dsf"], stdout=subprocess.PIPE,
                        stderr=subprocess.STDOUT, env=UI.subprocess_env())
@@ -589,13 +645,6 @@ def build_forests(lat, lon):
     UI.vprint(1, "   Tree cover: %.1f%%" % (100 * (landcover == TREE).mean()))
     took(t)
 
-    t = stage("Building forest polygons")
-    polys = mask_to_polygons((landcover == TREE).astype(numpy.uint8),
-                             lat, lon)
-    del landcover
-    UI.vprint(1, "  ", len(polys), "patches")
-    took(t)
-
     t = stage("Reading default forests and road network")
     pack_of = lambda dsf: os.path.dirname(os.path.dirname(
         os.path.dirname(dsf)))  # <pack>/Earth nav data/+XX+YYY/<tile>.dsf
@@ -615,27 +664,38 @@ def build_forests(lat, lon):
               len(corridors), "road segments")
     took(t)
 
-    t = stage("Cutting roads out of the forests")
-    polys = cut_corridors(polys, corridors)
-    polys = [q for p in polys if p.area >= min_area for q in split_polygon(p)]
-    # splitting can leave slivers
-    polys = [p for p in polys if p.area >= min_area]
-    UI.vprint(1, "  ", len(polys), "forest polygons")
+    t = stage("Building the leaf type map")
+    types = leaf_type_map(leaf, lat, landcover.shape[0] // type_cell)
+    del leaf
     took(t)
 
-    t = stage("Assigning leaf types")
-    types = assign_leaf_types(polys, leaf)
-    UI.vprint(1, "  ", dict(Counter(types)))
+    t = stage("Building forest polygons")
+    forests = forest_polygons((landcover == TREE).astype(numpy.uint8), types,
+                              lat)
+    del landcover, types
+    took(t)
+
+    t = stage("Cutting roads out of the forests")
+    for lt in LEAF_TYPES:
+        polys = cut_corridors(forests[lt], corridors)
+        polys = [q for p in polys if p.area >= min_area
+                 for q in split_polygon(p)]
+        # splitting can leave slivers
+        forests[lt] = [p for p in polys if p.area >= min_area]
+    total = sum(p.area for v in forests.values() for p in v)
+    UI.vprint(1, "  ", sum(map(len, forests.values())), "forest polygons,",
+              ", ".join("%s %.0f%%" % (lt, 100 * sum(p.area for p in v)
+                                       / total) for lt, v in forests.items()))
     took(t)
 
     t = stage("Writing forest overlay DSF")
     to_deg = lambda c: numpy.column_stack((c[:, 0] / kx + lon,
                                            c[:, 1] / ky + lat))
-    polys = shapely.transform(numpy.array(polys, dtype=object), to_deg)
     names = forest_def_names(leaf_defs, has_veglib)
-    layers = [(names[lt], [orient(p, 1.0) for p, ty in zip(polys, types)
-                           if ty == lt]) for lt in LEAF_TYPES]
-    dest = write_dsf(lat, lon, [lay for lay in layers if lay[1]])
+    layers = [(names[lt], [orient(p, 1.0) for p in shapely.transform(
+        numpy.array(v, dtype=object), to_deg)])
+        for lt, v in forests.items() if v]
+    dest = write_dsf(lat, lon, layers)
     if dest is None:
         UI.exit_message_and_bottom_line()
         return None
