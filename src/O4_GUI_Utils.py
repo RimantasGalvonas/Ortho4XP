@@ -39,6 +39,7 @@ import O4_Vector_Map as VMAP
 import O4_Mesh_Utils as MESH
 import O4_Mask_Utils as MASK
 import O4_Tile_Utils as TILE
+import O4_Forest_Utils as FOREST
 import O4_UI_Utils as UI
 import O4_Config_Utils as CFG
 
@@ -294,7 +295,7 @@ class Ortho4XP_GUI(tk.Tk):
         ).grid(row=0, column=13, rowspan=2, padx=5, pady=0)
 
         # Third row (Steps)
-        for i in range(5):
+        for i in range(6):
             self.frame_steps.columnconfigure(i, weight=1)
         ttk.Button(
             self.frame_steps,
@@ -324,8 +325,11 @@ class Ortho4XP_GUI(tk.Tk):
             command=self.build_tile,
         ).grid(row=0, column=3, padx=5, pady=0, sticky=N + S + E + W)
         ttk.Button(
-            self.frame_steps, text="    All in one     ", command=self.build_all
+            self.frame_steps, text="  Fill Forests  ", command=self.build_forests
         ).grid(row=0, column=4, padx=5, pady=0, sticky=N + S + E + W)
+        ttk.Button(
+            self.frame_steps, text="    All in one     ", command=self.build_all
+        ).grid(row=0, column=5, padx=5, pady=0, sticky=N + S + E + W)
 
         # Fourth row (Progress bars and controls)
         # Label(self.frame_left,anchor=W,text="DSF/Masks progress",
@@ -673,6 +677,20 @@ class Ortho4XP_GUI(tk.Tk):
             return 0
         self.working_thread = threading.Thread(
             target=TILE.build_tile, args=[tile]
+        )
+        self.working_thread.start()
+
+    def build_forests(self):
+        try:
+            tile = self.tile_from_interface()
+            if not tile:
+                return
+        except Exception as e:
+            UI.vprint(1, "Process aborted.\n")
+            _LOGGER.exception(e)
+            return 0
+        self.working_thread = threading.Thread(
+            target=FOREST.build_forests, args=[tile.lat, tile.lon]
         )
         self.working_thread.start()
 
@@ -1413,6 +1431,7 @@ class Ortho4XP_Earth_Preview(tk.Toplevel):
         "Draw water masks",
         "Build imagery/DSF",
         "Extract overlays",
+        "Fill forests",
         "Override tile configs",
     ]
 
@@ -2213,6 +2232,7 @@ class Ortho4XP_Earth_Preview(tk.Toplevel):
             self.v_["Draw water masks"].get(),
             self.v_["Build imagery/DSF"].get(),
             self.v_["Extract overlays"].get(),
+            self.v_["Fill forests"].get(),
             self.v_["Override tile configs"].get(),
         ]
         threading.Thread(target=TILE.build_tile_list, args=args).start()

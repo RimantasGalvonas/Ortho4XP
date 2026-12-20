@@ -13,6 +13,7 @@ import O4_Mesh_Utils as MESH
 import O4_Mask_Utils as MASK
 import O4_DSF_Utils as DSF
 import O4_Overlay_Utils as OVL
+import O4_Forest_Utils as FOREST
 from O4_Parallel_Utils import parallel_launch, parallel_join
 
 max_download_slots = 1
@@ -311,6 +312,12 @@ def build_all(tile):
         UI.exit_message_and_bottom_line("")
         return 0
     UI.is_working = 0
+    # Overlays first: the forest step reads their default forests
+    for step in (OVL.build_overlay, FOREST.build_forests):
+        step(tile.lat, tile.lon)
+        if UI.red_flag:
+            UI.exit_message_and_bottom_line("")
+            return 0
     if IMG.incomplete_imgs:
         UI.lvprint(
             0,
@@ -321,7 +328,8 @@ def build_all(tile):
 
 ################################################################################
 def build_tile_list(
-    tile, list_lat_lon, do_osm, do_mesh, do_mask, do_dsf, do_ovl, override_cfg
+    tile, list_lat_lon, do_osm, do_mesh, do_mask, do_dsf, do_ovl, do_forests,
+    override_cfg
 ):
     if UI.is_working:
         return 0
@@ -384,6 +392,11 @@ def build_tile_list(
                 return 0
         if do_ovl:
             OVL.build_overlay(lat, lon)
+            if UI.red_flag:
+                UI.exit_message_and_bottom_line()
+                return 0
+        if do_forests:
+            FOREST.build_forests(lat, lon)
             if UI.red_flag:
                 UI.exit_message_and_bottom_line()
                 return 0
