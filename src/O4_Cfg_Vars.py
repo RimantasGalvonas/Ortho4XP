@@ -290,6 +290,12 @@ cfg_tile_vars = {
         "default": 0.0,
         "hint": 'For layers of type "mask" in combined providers imageries, determines the extent (in meters) of the blur radius applied. This allows to smoothen some sea imageries where the wave or reflection pattern was too much present.',
     },
+    "target_xplane": {
+        "type": str,
+        "default": "XP12",
+        "values": ("XP12", "XP11"),
+        "hint": "X-Plane version the tiles are built for. XP12 is the original behaviour. XP11 reads the XP11 Global Scenery rasters by name (XP11 has no bathymetry raster, only elevation and sea_level) and forces the 'XP11 + bathy' water tech, since XP12 water does not exist in XP11.",
+    },
     "water_tech": {
         "type": str,
         "default": "XP11 + bathy",
@@ -424,6 +430,7 @@ list_dsf_vars = [
     "cover_airports_with_highres",
     "cover_extent",
     "cover_zl",
+    "target_xplane",
     "water_tech",
     "ratio_bathy",
     "ratio_water",

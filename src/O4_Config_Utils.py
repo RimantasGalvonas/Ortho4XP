@@ -1559,11 +1559,11 @@ class Ortho4XP_Config(tk.Toplevel):
         if cfg_vars[var]["type"] == int or cfg_vars[var]["type"] == float:
             return float(value)
         if cfg_vars[var]["type"] == bool:
-            return ast.literal_eval(value)
+            return value if isinstance(value, bool) else ast.literal_eval(value)
         if cfg_vars[var]["type"] == str:
             return str(value)
         if cfg_vars[var]["type"] == list:
-            return ast.literal_eval(value)
+            return value if isinstance(value, list) else ast.literal_eval(value)
 
     def dict_to_cfg(self, file:str, cfg_dict: dict) -> None:
         """

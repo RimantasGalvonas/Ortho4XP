@@ -359,7 +359,7 @@ def create_terrain_file(
 ################################################################################
 
 ################################################################################
-def extract_elevation_and_bathymetry_data(lat, lon):
+def extract_elevation_and_bathymetry_data(lat, lon, target_xplane="XP12"):
     UI.vprint(1, "     Extracting some rasters from X-Plane's Global Scenery")
     global_scenery_dsf = os.path.join(
         OVL.custom_overlay_src,
@@ -414,6 +414,7 @@ def extract_elevation_and_bathymetry_data(lat, lon):
     # read atoms
     atoms_len = file_len - 12 - 16  # 12 for HDR and 16 for MD5
     atoms_consumed = 0
+    bDEMN = b""
     while atoms_consumed < atoms_len:
         atom_hdr = f.read(4).decode("ascii")
         atom_len = struct.unpack("<I", f.read(4))[0]
@@ -423,6 +424,11 @@ def extract_elevation_and_bathymetry_data(lat, lon):
             bELEV = b""
             g = io.BytesIO(bDEMS_orig)
             consumed = 8
+            if target_xplane == "XP11":
+                # XP11: raster layers are identified by name (from the DEMN
+                # atom, which precedes DEMS in the file). XP11 DSFs hold
+                # elevation + sea_level and no bathymetry raster.
+                raster_names = bDEMN.split(b"\0") if bDEMN else []
             i = 0
             while consumed < atom_len:
                 bH = g.read(4)
@@ -430,7 +436,17 @@ def extract_elevation_and_bathymetry_data(lat, lon):
                 bL = g.read(4)
                 sub_atom_len = struct.unpack("<I", bL)[0]
                 bDATA = g.read(sub_atom_len - 8)
-                if (sub_atom_len > 100):
+                if target_xplane == "XP11":
+                    if sub_atom_hdr == "DMED":  # raster data sub-atom (DEMD)
+                        name = raster_names[i] if i < len(raster_names) else b""
+                        i += 1
+                        if name == b"elevation":
+                            bELEV = bDATA
+                        elif name == b"bathymetry" and len(bDATA) == len(bELEV):
+                            bathy = numpy.frombuffer(bDATA, dtype=numpy.int16)
+                            safe  = numpy.frombuffer(bELEV, dtype=numpy.int16) - 2
+                            bDATA = bytes(numpy.minimum(bathy, safe))
+                elif (sub_atom_len > 100):
                     i += 1
                     if (i == 1):
                         bELEV = bDATA
@@ -438,7 +454,7 @@ def extract_elevation_and_bathymetry_data(lat, lon):
                         # XP bathy data for inland water is only partial,
                         # we use a safe margin = DEM_elev - 2 to cope with it
                         bathy = numpy.frombuffer(bDATA, dtype=numpy.int16)
-                        safe  = numpy.frombuffer(bELEV, dtype=numpy.int16) - 2 
+                        safe  = numpy.frombuffer(bELEV, dtype=numpy.int16) - 2
                         bathy = numpy.minimum(bathy, safe)
                         bDATA = bytes(bathy)
                 bDEMS += bH + bL + bDATA
@@ -472,6 +488,13 @@ def build_dsf(tile, download_queue):
     
     dico_customzl = zone_list_to_ortho_dico(tile)
 
+    target_xplane = getattr(tile, "target_xplane", "XP12")
+    water_tech = tile.water_tech
+    if target_xplane == "XP11" and water_tech != "XP11 + bathy":
+        UI.vprint(1, "   WARNING: water_tech", water_tech, "is not available",
+                  "in X-Plane 11, using 'XP11 + bathy' instead.")
+        water_tech = "XP11 + bathy"
+
     # 1 Read mesh file
     UI.vprint(1, "-> Reading mesh file")
     mesh_filename = FNAMES.mesh_file(tile.build_dir, tile.lat, tile.lon)
@@ -486,7 +509,10 @@ def build_dsf(tile, download_queue):
         tri_types[i] = t
 
     # 3 Recut water tris for XP12
-    UI.vprint(1, "-> Adapting water triangles to XP12 requirements")
+    if target_xplane == "XP11":
+        UI.vprint(1, "-> Recutting water triangles for bathymetry")
+    else:
+        UI.vprint(1, "-> Adapting water triangles to XP12 requirements")
     (nbr_nodes, node_coords, node_types, node_is_coast, nbr_tris, tri_idx, 
         tri_types) = BATHY.recut_water_tris(node_coords, tri_idx, tri_types)
 
@@ -601,14 +627,14 @@ def build_dsf(tile, download_queue):
     for idx_dsfpool in range(dsf_pool_nbr):
         dsf_pools[idx_dsfpool] = array.array("H")
     dsf_pool_length = numpy.zeros(dsf_pool_nbr, "int")
-    if (tile.water_tech == "XP11 + bathy"):
+    if (water_tech == "XP11 + bathy"):
         # Land with ortho
         dsf_pool_plane = 7 * numpy.ones(dsf_pool_nbr, "int")
         # Masked ortho (UV1 = ortho, UV2 = border_tex (if aplicable))
         dsf_pool_plane[pool_nbr : 2 * pool_nbr] = 9
         # Regular XP water
         dsf_pool_plane[2 * pool_nbr : 3 * pool_nbr] = 7
-    elif (tile.water_tech == "XP12"):
+    elif (water_tech == "XP12"):
         # Land with ortho
         dsf_pool_plane = 7 * numpy.ones(dsf_pool_nbr, "int")
         # Masked ortho : UV1 = fetch/depth UV2 = ortho)
@@ -711,7 +737,7 @@ def build_dsf(tile, download_queue):
                 
                 # Is it an overlay terrain or the new XP 12 phys water type ?
                 # XP11 style => overlay
-                is_overlay = (tile.water_tech == "XP11 + bathy") 
+                is_overlay = (water_tech == "XP11 + bathy")
                 # No alpha channel in DDS => overlay
                 is_overlay |= not tile.imprint_masks_to_dds
                 
@@ -1087,7 +1113,8 @@ def build_dsf(tile, download_queue):
         bPROP += b"sim/creation_agent\0Patched by Ortho4XP\0"
 
     # Transfer DEM and bathymetry raster from Global Scenery tiles
-    (bDEMN, bDEMS) = extract_elevation_and_bathymetry_data(tile.lat, tile.lon)
+    (bDEMN, bDEMS) = extract_elevation_and_bathymetry_data(
+        tile.lat, tile.lon, target_xplane)
 
     # Computation of intermediate and of total length
     size_of_head_atom = 16 + len(bPROP)
