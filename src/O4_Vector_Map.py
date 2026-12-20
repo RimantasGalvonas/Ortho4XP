@@ -12,6 +12,7 @@ import O4_Vector_Utils as VECT
 import O4_File_Names as FNAMES
 import O4_Geo_Utils as GEO
 import O4_Airport_Utils as APT
+import O4_Water_Repair as WATER
 
 good_imagery_list = ()
 
@@ -543,6 +544,14 @@ def include_water(vector_map, tile):
     (water_area, sea_equiv_area) = OSM.OSM_to_MultiPolygon(
         water_layer, tile.lat, tile.lon, filter_large_lakes
     )
+    if not (os.path.isfile(custom_water) or os.path.isdir(custom_water_dir)):
+        # water areas cut at the tile edge in the cached data
+        repaired = WATER.repaired_water(tile.lat, tile.lon)
+        large = [p for p in repaired if p.area >= large_lake_threshold]
+        small = [p for p in repaired if p.area < large_lake_threshold]
+        water_area = geometry.MultiPolygon(list(water_area.geoms) + small)
+        sea_equiv_area = geometry.MultiPolygon(
+            list(sea_equiv_area.geoms) + large)
     if not water_area.is_empty:
         UI.vprint(1, "      Cleaning it.")
         try:
