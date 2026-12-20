@@ -1,23 +1,29 @@
-"""Forest fill: build an overlay DSF with forest polygons from ESA WorldCover.
+"""Forest fill: build a forest overlay DSF per tile, meant to replace the
+simHeaven X-* 7-forests packs (which stay on disk, disabled).
 
-Phase 1 ("replace below simHeaven" setup): every WorldCover tree-cover area of
-the tile becomes a forest polygon, and the DSF carries a whole-tile forest
-exclusion so that the default X-Plane forests below it are hidden. Placed
-under a forest pack with smart exclusions (e.g. simHeaven osm+autogen), that
-pack's own forests win where it has them.
+Per tile:
+- forest areas from ESA WorldCover 2021 tree cover,
+- minus corridors around the roads/railways/powerlines X-Plane draws there
+  (simHeaven 8-network, else yOrtho4XP_Overlays, else Global Scenery),
+- leaf type (conifer/broadleaf/mixed) of each forest taken from the default
+  X-Plane forests it overlaps (yOrtho4XP_Overlays, else Global Scenery),
+- written with a whole-tile forest exclusion, so the default forests below
+  are hidden.
 
 Output: yOrtho4XP_Forests/Earth nav data/<+XX+YYY>/<tile>.dsf
+Scenery order: below Global Airports, above yOrtho4XP_Overlays.
 
-Land cover data: ESA WorldCover 10m 2021 v200 (CC BY 4.0, (c) ESA WorldCover
+Land cover: ESA WorldCover 10m 2021 v200 (CC BY 4.0, (c) ESA WorldCover
 project / Contains modified Copernicus Sentinel data (2021)).
 """
 
 import math
 import os
+import re
 import shutil
-import struct
 import subprocess
 import time
+from collections import Counter
 
 import numpy
 import requests
@@ -40,103 +46,130 @@ except Exception:
 WORLDCOVER_URL = (
     "https://esa-worldcover.s3.eu-central-1.amazonaws.com/v200/2021/map/"
 )
-WORLDCOVER_TREE = 10  # "Tree cover" class
-WORLDCOVER_RES = 12000  # pixels per degree (1/12000 deg ~ 10 m)
+# WorldCover classes kept in the per-tile cutouts (everything else -> 0)
+LANDCOVER = {10: 1, 95: 1, 20: 2, 90: 3}  # tree, mangrove, shrub, wetland
+TREE = 1
 
-# Defaults (become config settings in phase 4)
-default_min_area = 200.0  # m2, patches below this are dropped
-default_simplify_max = 5.0  # m, max simplification tolerance (large patches)
-default_density = 255  # 0-255, X-Plane default forests all use 255
-default_exclude_below = True  # whole-tile forest exclusion
-max_vertices_per_polygon = 4000  # bigger polygons are split
-max_holes_per_polygon = 128  # DSF polygons allow at most 255 windings
-blocks_per_side = 16  # vectorize in 1/16 degree blocks (~4x7 km here)
+min_area = 200.0  # m2, smaller forest patches are dropped
+simplify_max = 5.0  # m, max simplification tolerance (large patches)
+road_margin = 2.0  # m, extra clearance on each side of a road corridor
+min_width = 1.0  # m, half the width of the narrowest part kept after cutting
+default_road_width = 8.0  # m, for network types whose width is unknown
+leaf_search_radius = 1000.0  # m, nearest default forest for the leaf type
+max_vertices = 4000  # per polygon, bigger ones are split
+max_holes = 128  # per polygon, DSF polygons allow at most 255 windings
+# Vectorize in 1/60 degree blocks: 200 WorldCover pixels everywhere,
+# ~1.1 x 1.9 km at 55N. Each block piece gets its own leaf type.
+blocks_per_side = 60
+
+LEAF_TYPES = ("coni", "broad", "mixed")
+PACK_PATTERNS = {  # matched anywhere in the folder name, case-insensitive,
+    # so renamed/disabled copies (e.g. "..._DISABLED") are found as well
+    "forests": r"simheaven_x-.*-7-forests",
+    "network": r"simheaven_x-.*-8-network",
+    "overlays": r"yortho4xp_overlays",
+    "veglib": r"simheaven_vegetation_library",
+}
 
 
+################################################################################
+# Land cover
 ################################################################################
 def worldcover_tile_name(lat, lon):
     """WorldCover tiles are 3x3 degrees, named after their SW corner."""
-    la = 3 * math.floor(lat / 3)
-    lo = 3 * math.floor(lon / 3)
+    la, lo = 3 * math.floor(lat / 3), 3 * math.floor(lon / 3)
     return "ESA_WorldCover_10m_2021_v200_{}{:02d}{}{:03d}_Map.tif".format(
-        "N" if la >= 0 else "S", abs(la), "E" if lo >= 0 else "W", abs(lo)
-    )
+        "N" if la >= 0 else "S", abs(la), "E" if lo >= 0 else "W", abs(lo))
 
 
-################################################################################
-def get_worldcover_file(lat, lon):
-    """Return the local path of the WorldCover tile, downloading if needed."""
+def landcover_cutout(lat, lon):
+    return os.path.join(FNAMES.Landcover_dir, "WorldCover",
+                        FNAMES.round_latlon(lat, lon),
+                        FNAMES.short_latlon(lat, lon) + ".tif")
+
+
+def download_worldcover(lat, lon):
+    """Download the 3x3 degree WorldCover tile. Returns its path, "" when
+    there is none (open ocean) or None on failure."""
     name = worldcover_tile_name(lat, lon)
     path = os.path.join(FNAMES.Landcover_dir, "WorldCover", name)
     if os.path.exists(path):
-        UI.vprint(1, "   Recycling", name)
         return path
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    url = WORLDCOVER_URL + name
-    UI.vprint(1, "   Downloading", url)
+    UI.vprint(1, "   Downloading", name)
     try:
-        r = requests.get(url, stream=True, timeout=60)
+        r = requests.get(WORLDCOVER_URL + name, stream=True, timeout=60)
     except Exception as e:
         UI.lvprint(0, "   ERROR: could not reach WorldCover server:", e)
         return None
     if r.status_code == 404:
-        # WorldCover has no tiles over open ocean
-        UI.vprint(1, "   No WorldCover tile here (open water).")
         return ""
     if r.status_code != 200:
         UI.lvprint(0, "   ERROR: WorldCover download failed, HTTP",
                    r.status_code)
         return None
-    total = int(r.headers.get("content-length", 0))
-    done = 0
-    last_pct = -1
+    total, done = int(r.headers.get("content-length", 0)), 0
     with open(path + ".part", "wb") as f:
         for chunk in r.iter_content(chunk_size=1 << 20):
             if UI.red_flag:
-                f.close()
-                os.remove(path + ".part")
-                return None
+                break
             f.write(chunk)
             done += len(chunk)
             if total:
-                pct = int(100 * done / total)
-                UI.progress_bar(1, pct)
-                if pct // 10 != last_pct // 10:
-                    UI.vprint(2, "     ", pct, "%")
-                last_pct = pct
-    if total and done != total:
+                UI.progress_bar(1, int(100 * done / total))
+    if UI.red_flag or (total and done != total):
         os.remove(path + ".part")
-        UI.lvprint(0, "   ERROR: WorldCover download incomplete.")
+        if not UI.red_flag:
+            UI.lvprint(0, "   ERROR: WorldCover download incomplete.")
         return None
     os.replace(path + ".part", path)
     return path
 
 
-################################################################################
-def read_tree_mask(wc_file, lat, lon):
-    """Return (dataset, band) of an in-memory uint8 raster: 1 = tree cover,
-    covering exactly the 1x1 degree tile."""
-    src = gdal.Open(wc_file)
+def split_worldcover(src_file):
+    """Cut a 3x3 degree WorldCover tile into compact 1x1 degree cutouts
+    (only the classes we use, 2 bits per pixel), then delete it."""
+    src = gdal.Open(src_file)
     gt = src.GetGeoTransform()
-    xoff = int(round((lon - gt[0]) / gt[1]))
-    yoff = int(round((lat + 1 - gt[3]) / gt[5]))
     n = int(round(1 / gt[1]))
-    data = src.GetRasterBand(1).ReadAsArray(xoff, yoff, n, n)
+    lut = numpy.zeros(256, numpy.uint8)
+    for k, v in LANDCOVER.items():
+        lut[k] = v
+    lon0, lat1 = int(round(gt[0])), int(round(gt[3]))
+    for dlat in range(3):
+        for dlon in range(3):
+            lat, lon = lat1 - 1 - dlat, lon0 + dlon
+            out = landcover_cutout(lat, lon)
+            os.makedirs(os.path.dirname(out), exist_ok=True)
+            data = lut[src.GetRasterBand(1).ReadAsArray(dlon * n, dlat * n,
+                                                        n, n)]
+            ds = gdal.GetDriverByName("GTiff").Create(
+                out + ".part", n, n, 1, gdal.GDT_Byte,
+                ["COMPRESS=DEFLATE", "ZLEVEL=9", "NBITS=2", "TILED=YES"])
+            ds.SetGeoTransform((lon, 1 / n, 0, lat + 1, 0, -1 / n))
+            ds.GetRasterBand(1).WriteArray(data)
+            ds = None
+            os.replace(out + ".part", out)
     src = None
-    mask = (data == WORLDCOVER_TREE).astype(numpy.uint8)
-    del data
-    ds = gdal.GetDriverByName("MEM").Create("", n, n, 1, gdal.GDT_Byte)
-    ds.SetGeoTransform((lon, 1 / n, 0, lat + 1, 0, -1 / n))
-    ds.SetProjection(
-        'GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,'
-        '298.257223563]],PRIMEM["Greenwich",0],UNIT["degree",'
-        '0.0174532925199433],AUTHORITY["EPSG","4326"]]'
-    )
-    band = ds.GetRasterBand(1)
-    band.WriteArray(mask)
-    return ds, band, float(mask.mean())
+    os.remove(src_file)
 
 
+def read_landcover(lat, lon):
+    """1x1 degree land cover array (values of LANDCOVER), None if there is no
+    data (open ocean), False on failure."""
+    cutout = landcover_cutout(lat, lon)
+    if not os.path.exists(cutout):
+        src = download_worldcover(lat, lon)
+        if not src:
+            return None if src == "" else False
+        UI.vprint(1, "   Cutting the WorldCover tile into 1x1 degree tiles")
+        split_worldcover(src)
+    ds = gdal.Open(cutout)  # keep a reference: the band dies with it
+    return ds.GetRasterBand(1).ReadAsArray()
+
+
+################################################################################
+# Geometry helpers
 ################################################################################
 def metres_per_degree(lat):
     """(kx, ky) metres per degree of longitude/latitude at the tile middle."""
@@ -146,11 +179,15 @@ def metres_per_degree(lat):
     return kx, ky
 
 
-################################################################################
-def split_polygon(poly, max_vertices, max_holes=None):
+def polygons_of(geom):
+    """The non-empty polygons contained in any geometry."""
+    if geom.geom_type == "Polygon":
+        return [] if geom.is_empty else [geom]
+    return [p for g in getattr(geom, "geoms", []) for p in polygons_of(g)]
+
+
+def split_polygon(poly):
     """Recursively halve polygons with too many vertices or holes."""
-    if max_holes is None:
-        max_holes = max_holes_per_polygon
     if (shapely.get_num_coordinates(poly) <= max_vertices
             and len(poly.interiors) <= max_holes):
         return [poly]
@@ -161,280 +198,346 @@ def split_polygon(poly, max_vertices, max_holes=None):
     else:
         mid = (miny + maxy) / 2
         halves = (box(minx, miny, maxx, mid), box(minx, mid, maxx, maxy))
-    out = []
-    for h in halves:
-        part = shapely.make_valid(poly.intersection(h))
-        for p in getattr(part, "geoms", [part]):
-            if p.geom_type == "Polygon" and not p.is_empty:
-                out.extend(split_polygon(p, max_vertices))
-            elif p.geom_type == "MultiPolygon":
-                for q in p.geoms:
-                    out.extend(split_polygon(q, max_vertices))
-    return out
+    return [q for h in halves
+            for p in polygons_of(shapely.make_valid(poly.intersection(h)))
+            for q in split_polygon(p)]
 
 
 ################################################################################
-def build_forest_polygons(band, lat, lon, min_area, simplify_max):
-    """Turn the tree mask into cleaned forest polygons in lon/lat."""
+# Raster -> polygons
+################################################################################
+def mask_to_polygons(mask, lat, lon):
+    """Polygons (in local metres) of the 1-cells of a 1x1 degree uint8 mask.
+    Specks/pinholes below min_area are removed first, and the vectorization
+    runs block by block: a connected forest network would otherwise become
+    one polygon with millions of points and thousands of holes."""
     kx, ky = metres_per_degree(lat)
-    n = band.XSize
-    pixel_area = (kx / n) * (ky / n)
-    # 1. Remove isolated specks and pinholes smaller than about min_area
-    #    (and at least 2 pixels, single pixels are mostly noise)
-    sieve_px = max(2, int(math.ceil(min_area / pixel_area)))
-    UI.vprint(1, "   Removing patches/holes smaller than", sieve_px,
-              "pixels (%.0f m2)" % (sieve_px * pixel_area))
-    gdal.SieveFilter(band, None, band, sieve_px, 8)
-    if UI.red_flag:
-        return []
-    # 2. Raster -> vector, block by block: one connected forest network can
-    #    otherwise become a single polygon with millions of points and
-    #    thousands of holes, which is extremely slow to simplify and far
-    #    beyond what a DSF polygon may hold.
-    UI.vprint(1, "   Vectorizing tree cover")
-    t = time.time()
+    n = mask.shape[0]
+    sieve_px = max(2, int(math.ceil(min_area / ((kx / n) * (ky / n)))))
+    mem = gdal.GetDriverByName("MEM")
+    ds = mem.Create("", n, n, 1, gdal.GDT_Byte)
+    ds.GetRasterBand(1).WriteArray(mask)
+    gdal.SieveFilter(ds.GetRasterBand(1), None, ds.GetRasterBand(1),
+                     sieve_px, 8)
+    mask = ds.GetRasterBand(1).ReadAsArray()
+    ds = None
     # GDAL >= 3.11 has vector support in "MEM", older versions use "Memory"
-    drv = ogr.GetDriverByName("MEM")
-    if drv is None or not drv.GetMetadataItem("DCAP_VECTOR"):
-        drv = ogr.GetDriverByName("Memory")
-    mask = band.ReadAsArray()
-    bsize = max(1, n // blocks_per_side)
+    vdrv = ogr.GetDriverByName("MEM")
+    if vdrv is None or not vdrv.GetMetadataItem("DCAP_VECTOR"):
+        vdrv = ogr.GetDriverByName("Memory")
+    bsize = -(-n // blocks_per_side)
     wkbs = []
-    nblocks = blocks_per_side * blocks_per_side
-    for bi, (by, bx) in enumerate(
-            (by, bx) for by in range(0, n, bsize) for bx in range(0, n, bsize)):
-        if UI.red_flag:
-            return []
-        sub = mask[by:by + bsize, bx:bx + bsize]
-        if not sub.any():
-            continue
-        h, w = sub.shape
-        bds = gdal.GetDriverByName("MEM").Create("", w, h, 1, gdal.GDT_Byte)
-        bds.SetGeoTransform((lon + bx / n, 1 / n, 0, lat + 1 - by / n, 0,
-                             -1 / n))
-        bband = bds.GetRasterBand(1)
-        bband.WriteArray(sub)
-        vds = drv.CreateDataSource("forests")
-        layer = vds.CreateLayer("forests", geom_type=ogr.wkbPolygon)
-        layer.CreateField(ogr.FieldDefn("v", ogr.OFTInteger))
-        gdal.Polygonize(bband, bband, layer, 0, [], callback=None)
-        wkbs.extend(bytes(feat.GetGeometryRef().ExportToWkb())
-                    for feat in layer)
-        vds = bds = None
-        UI.progress_bar(1, int(100 * (bi + 1) / nblocks))
-    del mask
-    UI.vprint(2, "    (vectorized in %.0fs)" % (time.time() - t))
+    for by in range(0, n, bsize):
+        for bx in range(0, n, bsize):
+            if UI.red_flag:
+                return []
+            sub = mask[by:by + bsize, bx:bx + bsize]
+            if not sub.any():
+                continue
+            bds = mem.Create("", sub.shape[1], sub.shape[0], 1, gdal.GDT_Byte)
+            # geotransform in local metres, so no reprojection is needed later
+            bds.SetGeoTransform((bx * kx / n, kx / n, 0, (n - by) * ky / n, 0,
+                                 -ky / n))
+            band = bds.GetRasterBand(1)
+            band.WriteArray(sub)
+            vds = vdrv.CreateDataSource("")
+            layer = vds.CreateLayer("", geom_type=ogr.wkbPolygon)
+            layer.CreateField(ogr.FieldDefn("v", ogr.OFTInteger))
+            gdal.Polygonize(band, band, layer, 0, [])
+            wkbs += [bytes(f.GetGeometryRef().ExportToWkb()) for f in layer]
+            vds = bds = None
     if not wkbs:
         return []
     polys = shapely.from_wkb(wkbs)
-    del wkbs
-    UI.vprint(1, "   ", len(polys), "raw patches")
-    # 3. Work in local metres so tolerances and areas are in m / m2
-    to_m = lambda c: numpy.column_stack(((c[:, 0] - lon) * kx,
-                                         (c[:, 1] - lat) * ky))
-    to_deg = lambda c: numpy.column_stack((c[:, 0] / kx + lon,
-                                           c[:, 1] / ky + lat))
-    polys = shapely.transform(polys, to_m)
-    t = time.time()
-    # 4. Smooth the pixel staircase: simplification tolerance grows with the
-    #    patch size so small groups of trees keep their shape
-    areas = shapely.area(polys)
-    tol = numpy.clip(0.05 * numpy.sqrt(areas), 1.0, simplify_max)
-    polys = shapely.simplify(polys, tol, preserve_topology=True)
-    polys = shapely.make_valid(polys)
-    UI.vprint(2, "    (simplified in %.0fs)" % (time.time() - t))
-    t = time.time()
-    # 5. Explode, drop slivers / tiny patches, split huge polygons
-    out = []
-    for g in polys:
-        for p in getattr(g, "geoms", [g]):
-            if p.geom_type == "MultiPolygon":
-                parts = list(p.geoms)
-            elif p.geom_type == "Polygon":
-                parts = [p]
-            else:
-                continue  # lines/points from make_valid
-            for q in parts:
-                if q.area < min_area:
-                    continue
-                out.extend(split_polygon(q, max_vertices_per_polygon))
-    UI.vprint(1, "   ", len(out), "forest polygons after cleaning")
-    UI.vprint(2, "    (cleaned/split in %.0fs)" % (time.time() - t))
-    t = time.time()
-    # 6. Back to degrees, clip to tile, enforce X-Plane winding
-    #    (outer ring counter-clockwise, holes clockwise)
-    tile = box(lon, lat, lon + 1, lat + 1)
-    result = []
-    for p in shapely.transform(numpy.array(out, dtype=object), to_deg):
-        if not tile.contains(p):
-            p = shapely.make_valid(p.intersection(tile))
-        for q in getattr(p, "geoms", [p]):
-            # area check again: splitting/clipping can leave slivers
-            if (q.geom_type == "Polygon" and not q.is_empty
-                    and q.area * kx * ky >= min_area):
-                result.append(orient(q, 1.0))
-    UI.vprint(2, "    (clipped/oriented in %.0fs)" % (time.time() - t))
-    return result
+    # Smooth the pixel staircase. The tolerance grows with the patch size, so
+    # small groups of trees keep their shape.
+    tol = numpy.clip(0.05 * numpy.sqrt(shapely.area(polys)), 1.0, simplify_max)
+    polys = shapely.make_valid(
+        shapely.simplify(polys, tol, preserve_topology=True))
+    return [p for g in polys for p in polygons_of(g)]
 
 
 ################################################################################
+# Reading other sceneries
+################################################################################
+def find_packs():
+    """{kind: [pack folders]} in the Ortho4XP folder and the Custom Scenery
+    folder of the config."""
+    import O4_Config_Utils as CFG
+    roots = [FNAMES.resource_path(".")]
+    if getattr(CFG, "custom_scenery_dir", ""):
+        roots.append(CFG.custom_scenery_dir)
+    packs = {k: [] for k in PACK_PATTERNS}
+    for root in roots:
+        if not os.path.isdir(root):
+            continue
+        for name in sorted(os.listdir(root)):
+            path = os.path.join(root, name)
+            for kind, pattern in PACK_PATTERNS.items():
+                if re.search(pattern, name, re.I) and os.path.isdir(path):
+                    packs[kind].append(path)
+    return packs
+
+
+def tile_dsf(pack, lat, lon):
+    f = os.path.join(pack, "Earth nav data", FNAMES.long_latlon(lat, lon)
+                     + ".dsf")
+    return f if os.path.exists(f) else None
+
+
 def global_scenery_dsf(lat, lon):
     for src in (OVL.custom_overlay_src, OVL.custom_overlay_src_alternate):
-        if not src:
-            continue
-        f = os.path.join(src, "Earth nav data",
-                         FNAMES.long_latlon(lat, lon) + ".dsf")
-        if os.path.exists(f):
+        f = src and tile_dsf(src, lat, lon)
+        if f:
             return f
     return None
 
 
-################################################################################
-def read_dsf_bytes(dsf_file):
-    """Return the raw bytes of a DSF, uncompressing 7z in memory."""
-    with open(dsf_file, "rb") as f:
-        head = f.read(2)
-    if head == b"7z":
-        r = subprocess.run([OVL.unzip_cmd, "e", "-so", dsf_file],
-                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                           env=UI.subprocess_env())
-        return r.stdout
-    with open(dsf_file, "rb") as f:
-        return f.read()
-
-
-################################################################################
-def dsf_polygon_defs(data):
-    """List of POLYGON_DEF names stored in a DSF (binary)."""
-    p = 12
-    while p < len(data) - 16:
-        hdr = data[p:p + 4]
-        size = struct.unpack("<I", data[p + 4:p + 8])[0]
-        if hdr == b"NFED":
-            q = p + 8
-            while q < p + size:
-                sub = data[q:q + 4]
-                sub_size = struct.unpack("<I", data[q + 4:q + 8])[0]
-                if sub == b"YLOP":
-                    return [x.decode("ascii", "replace")
-                            for x in data[q + 8:q + sub_size].split(b"\0")
-                            if x]
-                q += sub_size
-        if size < 8:
-            break
-        p += size
-    return []
-
-
-################################################################################
-def choose_forest_def(lat, lon):
-    """Pick a forest type that suits the tile's climate, taken from the forest
-    definitions X-Plane's own Global Scenery uses for this tile."""
-    dsf = global_scenery_dsf(lat, lon)
-    defs = []
-    if dsf:
-        try:
-            defs = [d for d in dsf_polygon_defs(read_dsf_bytes(dsf))
-                    if d.endswith(".for")]
-        except Exception as e:
-            UI.vprint(1, "   WARNING: could not read", dsf, ":", e)
-    for pref in ("/mixed_", "/broad_", "/coni_"):
-        for d in defs:
-            if pref in d and "_sp_" not in d:
-                return d
-    if defs:
-        return defs[0]
-    UI.vprint(1, "   WARNING: no forest type found in Global Scenery for",
-              "this tile, using lib/g8/mixed_tmp_sdry.for")
-    return "lib/g8/mixed_tmp_sdry.for"
-
-
-################################################################################
-def write_forest_dsf(lat, lon, polygons, forest_def, density, exclude_below):
-    """Write the polygons as a text DSF and compile it with DSFTool."""
-    base = FNAMES.short_latlon(lat, lon) + "_forests"
-    txt = os.path.join(FNAMES.Tmp_dir, base + ".txt")
-    dsf_tmp = os.path.join(FNAMES.Tmp_dir, base + ".dsf")
+def dsf_text_lines(dsf):
+    """Lines of the DSF converted to text by DSFTool (7z DSFs uncompressed
+    first). Temporary files are removed afterwards."""
+    tmp = os.path.join(FNAMES.Tmp_dir, "forest_read")
     os.makedirs(FNAMES.Tmp_dir, exist_ok=True)
-    with open(txt, "w") as f:
+    with open(dsf, "rb") as f:
+        packed = f.read(2) == b"7z"
+    if packed:
+        with open(tmp + ".dsf", "wb") as f:
+            subprocess.run([OVL.unzip_cmd, "e", "-so", dsf], stdout=f,
+                           stderr=subprocess.DEVNULL, env=UI.subprocess_env())
+    subprocess.run([OVL.dsftool_cmd.strip(), "-dsf2text",
+                    tmp + ".dsf" if packed else dsf, tmp + ".txt"],
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                   env=UI.subprocess_env())
+    try:
+        with open(tmp + ".txt", errors="replace") as f:
+            yield from f
+    finally:
+        for ext in (".dsf", ".txt", ".txt.elevation.raw",
+                    ".txt.sea_level.raw"):
+            if os.path.exists(tmp + ext):
+                os.remove(tmp + ext)
+
+
+def read_dsf(dsf, lat, lon, forests=True, network=True):
+    """Default forests and road network of a DSF, in local metres:
+    ({leaf type: [polygons]}, [forest def file names],
+     [(network def index, subtype, points)], [network defs])
+    """
+    kx, ky = metres_per_degree(lat)
+    xy = lambda a, b: ((float(a) - lon) * kx, (float(b) - lat) * ky)
+    pol_defs, for_names, net_defs = [], [], []
+    leaf = {t: [] for t in LEAF_TYPES}
+    segments = []
+    cur, rings, pts = None, [], []
+    for line in dsf_text_lines(dsf):
+        t = line.split()
+        if not t:
+            continue
+        key = t[0]
+        if key == "POLYGON_DEF":
+            base = t[1].rsplit("/", 1)[-1]
+            pol_defs.append(next((lt for lt in LEAF_TYPES
+                                  if base.startswith(lt)), None))
+            if pol_defs[-1]:
+                for_names.append(base)
+        elif key == "NETWORK_DEF":
+            net_defs.append(t[1])
+        elif forests and key == "BEGIN_POLYGON":
+            cur = pol_defs[int(t[1])] if int(t[2]) < 256 else None
+            rings = []
+        elif cur and key == "BEGIN_WINDING":
+            pts = []
+        elif cur and key == "POLYGON_POINT":
+            pts.append(xy(t[1], t[2]))
+        elif cur and key == "END_WINDING":
+            rings.append(pts)
+        elif cur and key == "END_POLYGON":
+            if len(rings[0]) > 2:
+                leaf[cur].append(shapely.Polygon(
+                    rings[0], [r for r in rings[1:] if len(r) > 2]))
+            cur = None
+        elif network and key.startswith("BEGIN_SEGMENT"):
+            seg = (int(t[1]), int(t[2]), [xy(t[4], t[5])])
+        elif network and key.startswith("SHAPE_POINT"):
+            seg[2].append(xy(t[1], t[2]))
+        elif network and key.startswith("END_SEGMENT"):
+            seg[2].append(xy(t[2], t[3]))
+            segments.append(seg)
+    return leaf, for_names, segments, net_defs
+
+
+_net_widths = {}
+
+
+def network_widths(net_def, pack, xplane_dir):
+    """{subtype: drawn width in m} of a network definition, resolved through
+    the pack's own library.txt first, then X-Plane's default libraries, as
+    X-Plane does (e.g. simHeaven overrides lib/g10/roads_EU.net)."""
+    libs = [pack] + sorted(
+        os.path.join(xplane_dir, "Resources", "default scenery", d)
+        for d in (os.listdir(os.path.join(xplane_dir, "Resources",
+                                          "default scenery"))
+                  if xplane_dir else []))
+    net_file = os.path.join(pack, net_def)
+    for lib in libs:
+        lib_txt = os.path.join(lib, "library.txt")
+        if not os.path.exists(lib_txt):
+            continue
+        with open(lib_txt, errors="replace") as f:
+            for line in f:
+                t = line.split()
+                if len(t) >= 3 and t[0] == "EXPORT" and t[1] == net_def:
+                    net_file = os.path.join(lib, t[2])
+                    break
+            else:
+                continue
+        break
+    if net_file in _net_widths:
+        return _net_widths[net_file]
+    widths = {}
+    if os.path.exists(net_file):
+        road_type, draped, cur = {}, {}, None
+        with open(net_file, errors="replace") as f:
+            for line in f:
+                t = line.split()
+                if not t:
+                    continue
+                if t[0] == "ROAD_TYPE":
+                    road_type[int(t[1])] = float(t[2])
+                elif t[0] == "ROAD_DRAPED":
+                    cur = int(t[2])
+                    draped[cur] = []
+                elif t[0] == "ROAD_DRAPE_CHOICE" and cur is not None:
+                    draped[cur].append(int(t[2]))
+                elif not t[0].startswith("#"):
+                    cur = None
+        for sub, choices in draped.items():
+            w = [road_type[c] for c in choices if c in road_type]
+            if w:
+                widths[sub] = max(w)
+    _net_widths[net_file] = widths
+    return widths
+
+
+def road_corridors(segments, net_defs, pack, xplane_dir):
+    """Buffered road/rail/powerline corridors (local metres)."""
+    widths = [network_widths(d, pack, xplane_dir) for d in net_defs]
+    lines, half = [], []
+    for d, sub, pts in segments:
+        if len(pts) > 1:
+            lines.append(shapely.LineString(pts))
+            half.append(widths[d].get(sub, default_road_width) / 2
+                        + road_margin)
+    if not lines:
+        return []
+    return list(shapely.buffer(lines, half, quad_segs=2, cap_style="flat"))
+
+
+################################################################################
+# Forest polygons
+################################################################################
+def cut_corridors(polys, corridors):
+    """Remove the corridors from the polygons, then the parts narrower than
+    2 * min_width they leave (slivers, necks): those would self-intersect
+    once DSF rounds the coordinates (~1-1.5 m)."""
+    if not corridors:
+        return polys
+    tree = shapely.STRtree(corridors)
+    hits = {}
+    for i, j in zip(*tree.query(polys, predicate="intersects")):
+        hits.setdefault(i, []).append(j)
+    out = [p for i, p in enumerate(polys) if i not in hits]
+    cut = [shapely.make_valid(polys[i].difference(shapely.union_all(
+        [corridors[j] for j in js]))) for i, js in hits.items()]
+    cut = shapely.buffer(shapely.buffer(cut, -min_width, join_style="mitre"),
+                         min_width, join_style="mitre")
+    return out + [p for g in cut for p in polygons_of(g)]
+
+
+def assign_leaf_types(polys, leaf):
+    """Leaf type of each polygon: that of the default forest under a point
+    inside it, else of the nearest one within leaf_search_radius, else the
+    tile's most common one (by area), else mixed."""
+    if not any(leaf.values()):
+        return ["mixed"] * len(polys)
+    ref = shapely.make_valid([p for lt in LEAF_TYPES for p in leaf[lt]])
+    ref_type = [lt for lt in LEAF_TYPES for _ in leaf[lt]]
+    tile_type = max(LEAF_TYPES, key=lambda lt: sum(p.area for p in leaf[lt]))
+    types = [None] * len(polys)
+    tree = shapely.STRtree(ref)
+    pts = shapely.point_on_surface(polys)
+    for i, j in zip(*tree.query(pts, predicate="within")):
+        types[i] = ref_type[j]
+    todo = [i for i, t in enumerate(types) if t is None]
+    if todo:
+        for i, j in zip(*tree.query_nearest(pts[todo],
+                                             max_distance=leaf_search_radius)):
+            types[todo[i]] = ref_type[j]
+    return [t or tile_type for t in types]
+
+
+def forest_def_names(leaf_defs, has_veglib):
+    """POLYGON_DEF name for each leaf type."""
+    if has_veglib:
+        return {lt: "simheaven/forests/{}.for".format(lt) for lt in LEAF_TYPES}
+    # X-Plane's own climate specific types, e.g. lib/g8/coni_tmp_sdry.for
+    climate = next((d.split("_", 1)[1] for d in leaf_defs if "_" in d),
+                   "tmp_sdry.for")
+    return {lt: "lib/g8/{}_{}".format(lt, climate) for lt in LEAF_TYPES}
+
+
+################################################################################
+# Output
+################################################################################
+def write_dsf(lat, lon, layers):
+    """Write [(POLYGON_DEF, [polygons in lon/lat])] as an overlay DSF with a
+    whole-tile forest exclusion, compiled with DSFTool."""
+    base = os.path.join(FNAMES.Tmp_dir, FNAMES.short_latlon(lat, lon)
+                        + "_forests")
+    os.makedirs(FNAMES.Tmp_dir, exist_ok=True)
+    with open(base + ".txt", "w") as f:
         f.write("I\n800 written by Ortho4XP\nDSF2TEXT\n\n")
-        f.write("PROPERTY sim/planet earth\n")
-        f.write("PROPERTY sim/overlay 1\n")
-        f.write("PROPERTY sim/creation_agent Ortho4XP forest fill\n")
-        if exclude_below:
-            f.write("PROPERTY sim/exclude_for {}/{}/{}/{}\n".format(
-                lon, lat, lon + 1, lat + 1))
-        f.write("PROPERTY sim/west {}\n".format(lon))
-        f.write("PROPERTY sim/east {}\n".format(lon + 1))
-        f.write("PROPERTY sim/north {}\n".format(lat + 1))
-        f.write("PROPERTY sim/south {}\n".format(lat))
-        f.write("\nPOLYGON_DEF {}\n\n".format(forest_def))
-        for p in polygons:
-            f.write("BEGIN_POLYGON 0 {} 2\n".format(density))
-            for ring in (p.exterior, *p.interiors):
-                f.write("BEGIN_WINDING\n")
-                # DSF windings are not closed: drop the repeated last point
-                for x, y in ring.coords[:-1]:
-                    f.write("POLYGON_POINT {:.9f} {:.9f}\n".format(x, y))
-                f.write("END_WINDING\n")
-            f.write("END_POLYGON\n")
-    UI.vprint(1, "   Converting to binary DSF")
-    r = subprocess.run([OVL.dsftool_cmd.strip(), "-text2dsf", txt, dsf_tmp],
-                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                       env=UI.subprocess_env())
-    for line in r.stdout.decode("utf-8", "replace").splitlines():
-        UI.vprint(2, "     " + line)
-    if r.returncode or not os.path.exists(dsf_tmp):
-        UI.lvprint(0, "   ERROR: DSFTool failed, text DSF kept in", txt)
+        for prop in ("sim/planet earth", "sim/overlay 1",
+                     "sim/creation_agent Ortho4XP forest fill",
+                     "sim/exclude_for {}/{}/{}/{}".format(lon, lat, lon + 1,
+                                                         lat + 1),
+                     "sim/west {}".format(lon), "sim/east {}".format(lon + 1),
+                     "sim/north {}".format(lat + 1),
+                     "sim/south {}".format(lat)):
+            f.write("PROPERTY " + prop + "\n")
+        for name, _ in layers:
+            f.write("POLYGON_DEF " + name + "\n")
+        for idx, (_, polys) in enumerate(layers):
+            for p in polys:
+                f.write("BEGIN_POLYGON {} 255 2\n".format(idx))
+                for ring in (p.exterior, *p.interiors):
+                    f.write("BEGIN_WINDING\n")
+                    # DSF windings are not closed: skip the repeated point
+                    for x, y in ring.coords[:-1]:
+                        f.write("POLYGON_POINT {:.9f} {:.9f}\n".format(x, y))
+                    f.write("END_WINDING\n")
+                f.write("END_POLYGON\n")
+    r = subprocess.run([OVL.dsftool_cmd.strip(), "-text2dsf", base + ".txt",
+                        base + ".dsf"], stdout=subprocess.PIPE,
+                       stderr=subprocess.STDOUT, env=UI.subprocess_env())
+    if r.returncode or not os.path.exists(base + ".dsf"):
+        UI.lvprint(0, "   ERROR: DSFTool failed, text DSF kept in",
+                   base + ".txt")
+        UI.vprint(1, r.stdout.decode("utf-8", "replace"))
         return None
-    dest_dir = os.path.join(FNAMES.Forest_overlay_dir, "Earth nav data",
-                            FNAMES.round_latlon(lat, lon))
-    os.makedirs(dest_dir, exist_ok=True)
-    dest = os.path.join(dest_dir, FNAMES.short_latlon(lat, lon) + ".dsf")
-    shutil.move(dsf_tmp, dest)
-    if UI.cleaning_level:
-        os.remove(txt)
+    dest = os.path.join(FNAMES.Forest_overlay_dir, "Earth nav data",
+                        FNAMES.long_latlon(lat, lon) + ".dsf")
+    os.makedirs(os.path.dirname(dest), exist_ok=True)
+    shutil.move(base + ".dsf", dest)
+    os.remove(base + ".txt")
     return dest
 
 
 ################################################################################
-def save_preview(band, polygons, lat, lon, size=2048):
-    """PNG overview: grey = WorldCover tree cover, green = forest polygons."""
-    from PIL import Image, ImageDraw
-    n = band.XSize
-    step = n // size
-    small = band.ReadAsArray(buf_xsize=size, buf_ysize=size)
-    img = Image.new("RGB", (size, size), (235, 230, 220))
-    img.paste((150, 150, 150), mask=Image.fromarray(small * 255))
-    draw = ImageDraw.Draw(img)
-    sx = sy = size
-    for p in polygons:
-        pts = [((x - lon) * sx, (lat + 1 - y) * sy) for x, y in
-               p.exterior.coords]
-        if len(pts) > 2:
-            draw.polygon(pts, fill=(40, 140, 40), outline=(0, 70, 0))
-        for hole in p.interiors:
-            pts = [((x - lon) * sx, (lat + 1 - y) * sy) for x, y in
-                   hole.coords]
-            if len(pts) > 2:
-                draw.polygon(pts, fill=(235, 230, 220))
-    out_dir = os.path.join(FNAMES.Forest_overlay_dir, "Previews")
-    os.makedirs(out_dir, exist_ok=True)
-    out = os.path.join(out_dir, FNAMES.short_latlon(lat, lon) + ".png")
-    img.save(out)
-    return out
-
-
+# Step
 ################################################################################
-def build_forests(lat, lon, min_area=None, simplify_max=None, density=None,
-                  exclude_below=None, forest_def=None, preview=True):
-    """Step: Fill forests for one tile. Returns the DSF path or None."""
-    min_area = default_min_area if min_area is None else min_area
-    simplify_max = default_simplify_max if simplify_max is None \
-        else simplify_max
-    density = default_density if density is None else density
-    exclude_below = default_exclude_below if exclude_below is None \
-        else exclude_below
+def build_forests(lat, lon):
+    """Build the forest overlay of one tile. Returns the DSF path or None."""
     if UI.is_working:
         return None
     UI.is_working = 1
@@ -447,37 +550,98 @@ def build_forests(lat, lon, min_area=None, simplify_max=None, density=None,
     if not has_gdal:
         UI.exit_message_and_bottom_line("   ERROR: forest fill needs GDAL.")
         return None
-    UI.vprint(1, "-> Getting ESA WorldCover land cover")
-    wc_file = get_worldcover_file(lat, lon)
-    if wc_file is None:
+    kx, ky = metres_per_degree(lat)
+
+    def stage(msg):
+        UI.vprint(1, "-> " + msg)
+        return time.time()
+
+    def took(t):
+        UI.vprint(2, "    (%.0fs)" % (time.time() - t))
+
+    stage("Finding source sceneries")
+    import O4_Config_Utils as CFG
+    packs = find_packs()
+
+    def first_dsf(kind):
+        return next(filter(None, (tile_dsf(p, lat, lon)
+                                  for p in packs[kind])), None)
+
+    defaults_dsf = first_dsf("overlays") or global_scenery_dsf(lat, lon)
+    network_dsf = first_dsf("network") or defaults_dsf
+    has_veglib = bool(packs["veglib"])
+    xplane_dir = (os.path.dirname(os.path.normpath(CFG.custom_scenery_dir))
+                  if getattr(CFG, "custom_scenery_dir", "") else "")
+    for label, f in (("Default forests", defaults_dsf),
+                     ("Road network", network_dsf)):
+        UI.vprint(1, "  ", label + ":", f or "NOT FOUND")
+    UI.vprint(1, "   Vegetation library:",
+              "simHeaven" if has_veglib else "X-Plane default")
+
+    t = stage("Reading land cover")
+    landcover = read_landcover(lat, lon)
+    if landcover is False or UI.red_flag:
         UI.exit_message_and_bottom_line()
         return None
-    if wc_file == "":
-        UI.exit_message_and_bottom_line("   Nothing to do for this tile.")
+    if landcover is None:
+        UI.exit_message_and_bottom_line("   No land cover here (ocean).")
         return None
-    UI.vprint(1, "-> Reading tree cover")
-    ds, band, tree_share = read_tree_mask(wc_file, lat, lon)
-    UI.vprint(1, "   Tree cover: %.1f%% of the tile" % (100 * tree_share))
-    UI.vprint(1, "-> Building forest polygons")
-    polygons = build_forest_polygons(band, lat, lon, min_area, simplify_max)
-    if UI.red_flag:
-        UI.exit_message_and_bottom_line()
-        return None
-    if forest_def is None:
-        forest_def = choose_forest_def(lat, lon)
-    UI.vprint(1, "   Forest type:", forest_def, " density:", density)
-    UI.vprint(1, "-> Writing forest overlay DSF")
-    dest = write_forest_dsf(lat, lon, polygons, forest_def, density,
-                            exclude_below)
+    UI.vprint(1, "   Tree cover: %.1f%%" % (100 * (landcover == TREE).mean()))
+    took(t)
+
+    t = stage("Building forest polygons")
+    polys = mask_to_polygons((landcover == TREE).astype(numpy.uint8),
+                             lat, lon)
+    del landcover
+    UI.vprint(1, "  ", len(polys), "patches")
+    took(t)
+
+    t = stage("Reading default forests and road network")
+    pack_of = lambda dsf: os.path.dirname(os.path.dirname(
+        os.path.dirname(dsf)))  # <pack>/Earth nav data/+XX+YYY/<tile>.dsf
+    leaf, leaf_defs, corridors = {lt: [] for lt in LEAF_TYPES}, [], []
+    if defaults_dsf:
+        same = network_dsf == defaults_dsf
+        leaf, leaf_defs, segs, ndefs = read_dsf(defaults_dsf, lat, lon,
+                                                network=same)
+        if same:
+            corridors = road_corridors(segs, ndefs, pack_of(defaults_dsf),
+                                       xplane_dir)
+    if network_dsf and network_dsf != defaults_dsf:
+        _, _, segs, ndefs = read_dsf(network_dsf, lat, lon, forests=False)
+        corridors = road_corridors(segs, ndefs, pack_of(network_dsf),
+                                   xplane_dir)
+    UI.vprint(1, "  ", sum(map(len, leaf.values())), "default forests,",
+              len(corridors), "road segments")
+    took(t)
+
+    t = stage("Cutting roads out of the forests")
+    polys = cut_corridors(polys, corridors)
+    polys = [q for p in polys if p.area >= min_area for q in split_polygon(p)]
+    # splitting can leave slivers
+    polys = [p for p in polys if p.area >= min_area]
+    UI.vprint(1, "  ", len(polys), "forest polygons")
+    took(t)
+
+    t = stage("Assigning leaf types")
+    types = assign_leaf_types(polys, leaf)
+    UI.vprint(1, "  ", dict(Counter(types)))
+    took(t)
+
+    t = stage("Writing forest overlay DSF")
+    to_deg = lambda c: numpy.column_stack((c[:, 0] / kx + lon,
+                                           c[:, 1] / ky + lat))
+    polys = shapely.transform(numpy.array(polys, dtype=object), to_deg)
+    names = forest_def_names(leaf_defs, has_veglib)
+    layers = [(names[lt], [orient(p, 1.0) for p, ty in zip(polys, types)
+                           if ty == lt]) for lt in LEAF_TYPES]
+    dest = write_dsf(lat, lon, [lay for lay in layers if lay[1]])
     if dest is None:
         UI.exit_message_and_bottom_line()
         return None
     UI.vprint(1, "   Written", dest,
               "(%s)" % UI.human_print(os.path.getsize(dest), "B"))
-    if preview:
-        UI.vprint(1, "-> Saving preview")
-        UI.vprint(1, "  ", save_preview(band, polygons, lat, lon))
-    ds = None
+    took(t)
     UI.logprint("Forest fill for tile lat=", lat, ", lon=", lon,
                 ": normal exit.")
     UI.timings_and_bottom_line(timer)
@@ -489,12 +653,12 @@ if __name__ == "__main__":
     # Command line use (until the GUI button exists), from the Ortho4XP folder:
     #   python src\O4_Forest_Utils.py 54 25 [54 24 ...]
     import sys
-    os.chdir(FNAMES.resource_path("."))
     sys.path.append(FNAMES.Provider_dir)
-    import O4_Config_Utils  # noqa: F401  loads Ortho4XP.cfg (overlay src...)
+    import O4_Config_Utils  # noqa: F401  loads Ortho4XP.cfg
     args = [int(a) for a in sys.argv[1:]]
     if not args or len(args) % 2:
         print("Usage: python src\\O4_Forest_Utils.py LAT LON [LAT LON ...]")
         sys.exit(1)
+    UI.verbosity = 2
     for la, lo in zip(args[::2], args[1::2]):
         build_forests(la, lo)
