@@ -395,16 +395,20 @@ def dsf_text_lines(dsf):
                 os.remove(tmp + ext)
 
 
-def read_dsf(dsf, lat, lon, forests=True, network=True):
-    """Default forests and road network of a DSF, in local metres:
-    ({leaf type: [polygons]}, [forest def file names],
-     [(network def index, subtype, points)], [network defs])
-    """
+def leaf_type(forest_def):
+    """Leaf type of a forest definition (e.g. lib/g8/coni_tmp_sdry.for), None
+    for other vegetation (orchards, shrubs...)."""
+    base = forest_def.rsplit("/", 1)[-1]
+    return next((lt for lt in LEAF_TYPES if base.startswith(lt)), None)
+
+
+def read_dsf(dsf, lat, lon):
+    """Area forests and road network of a DSF, in local metres:
+    ({(forest def, density): [polygons]},
+     [(network def index, subtype, points)], [network defs])"""
     kx, ky = metres_per_degree(lat)
     xy = lambda a, b: ((float(a) - lon) * kx, (float(b) - lat) * ky)
-    pol_defs, for_names, net_defs = [], [], []
-    leaf = {t: [] for t in LEAF_TYPES}
-    segments = []
+    pol_defs, net_defs, forests, segments = [], [], {}, []
     cur, rings, pts = None, [], []
     for line in dsf_text_lines(dsf):
         t = line.split()
@@ -412,15 +416,14 @@ def read_dsf(dsf, lat, lon, forests=True, network=True):
             continue
         key = t[0]
         if key == "POLYGON_DEF":
-            base = t[1].rsplit("/", 1)[-1]
-            pol_defs.append(next((lt for lt in LEAF_TYPES
-                                  if base.startswith(lt)), None))
-            if pol_defs[-1]:
-                for_names.append(base)
+            pol_defs.append(t[1])
         elif key == "NETWORK_DEF":
             net_defs.append(t[1])
-        elif forests and key == "BEGIN_POLYGON":
-            cur = pol_defs[int(t[1])] if int(t[2]) < 256 else None
+        elif key == "BEGIN_POLYGON":
+            d, density = pol_defs[int(t[1])], int(t[2])
+            # area forests only (line/point forests have density >= 256)
+            cur = (d, density) if d.endswith(".for") and density < 256 \
+                else None
             rings = []
         elif cur and key == "BEGIN_WINDING":
             pts = []
@@ -430,17 +433,17 @@ def read_dsf(dsf, lat, lon, forests=True, network=True):
             rings.append(pts)
         elif cur and key == "END_POLYGON":
             if len(rings[0]) > 2:
-                leaf[cur].append(shapely.Polygon(
+                forests.setdefault(cur, []).append(shapely.Polygon(
                     rings[0], [r for r in rings[1:] if len(r) > 2]))
             cur = None
-        elif network and key.startswith("BEGIN_SEGMENT"):
+        elif key.startswith("BEGIN_SEGMENT"):
             seg = (int(t[1]), int(t[2]), [xy(t[4], t[5])])
-        elif network and key.startswith("SHAPE_POINT"):
+        elif key.startswith("SHAPE_POINT"):
             seg[2].append(xy(t[1], t[2]))
-        elif network and key.startswith("END_SEGMENT"):
+        elif key.startswith("END_SEGMENT"):
             seg[2].append(xy(t[2], t[3]))
             segments.append(seg)
-    return leaf, for_names, segments, net_defs
+    return forests, segments, net_defs
 
 
 _net_widths = {}
@@ -545,8 +548,8 @@ def forest_def_names(leaf_defs, has_veglib):
 # Output
 ################################################################################
 def write_dsf(lat, lon, layers):
-    """Write [(POLYGON_DEF, [polygons in lon/lat])] as an overlay DSF with a
-    whole-tile forest exclusion, compiled with DSFTool."""
+    """Write [(POLYGON_DEF, density, [polygons in lon/lat])] as an overlay
+    DSF with a whole-tile forest exclusion, compiled with DSFTool."""
     base = os.path.join(FNAMES.Tmp_dir, FNAMES.short_latlon(lat, lon)
                         + "_forests")
     os.makedirs(FNAMES.Tmp_dir, exist_ok=True)
@@ -560,11 +563,11 @@ def write_dsf(lat, lon, layers):
                      "sim/north {}".format(lat + 1),
                      "sim/south {}".format(lat)):
             f.write("PROPERTY " + prop + "\n")
-        for name, _ in layers:
+        for name, _, _ in layers:
             f.write("POLYGON_DEF " + name + "\n")
-        for idx, (_, polys) in enumerate(layers):
+        for idx, (_, density, polys) in enumerate(layers):
             for p in polys:
-                text = ["BEGIN_POLYGON %d 255 2\n" % idx]
+                text = ["BEGIN_POLYGON %d %d 2\n" % (idx, density)]
                 for ring in (p.exterior, *p.interiors):
                     # DSF windings are not closed: skip the repeated point
                     text.append("BEGIN_WINDING\n" + "".join(
@@ -625,11 +628,13 @@ def build_forests(lat, lon):
 
     defaults_dsf = first_dsf("overlays") or global_scenery_dsf(lat, lon)
     network_dsf = first_dsf("network") or defaults_dsf
+    special_dsf = first_dsf("forests")
     has_veglib = bool(packs["veglib"])
     xplane_dir = (os.path.dirname(os.path.normpath(CFG.custom_scenery_dir))
                   if getattr(CFG, "custom_scenery_dir", "") else "")
     for label, f in (("Default forests", defaults_dsf),
-                     ("Road network", network_dsf)):
+                     ("Road network", network_dsf),
+                     ("Orchards, shrubs, wetland...", special_dsf)):
         UI.vprint(1, "  ", label + ":", f or "NOT FOUND")
     UI.vprint(1, "   Vegetation library:",
               "simHeaven" if has_veglib else "X-Plane default")
@@ -645,23 +650,26 @@ def build_forests(lat, lon):
     UI.vprint(1, "   Tree cover: %.1f%%" % (100 * (landcover == TREE).mean()))
     took(t)
 
-    t = stage("Reading default forests and road network")
+    t = stage("Reading default forests, road network, other vegetation")
     pack_of = lambda dsf: os.path.dirname(os.path.dirname(
         os.path.dirname(dsf)))  # <pack>/Earth nav data/+XX+YYY/<tile>.dsf
-    leaf, leaf_defs, corridors = {lt: [] for lt in LEAF_TYPES}, [], []
-    if defaults_dsf:
-        same = network_dsf == defaults_dsf
-        leaf, leaf_defs, segs, ndefs = read_dsf(defaults_dsf, lat, lon,
-                                                network=same)
-        if same:
-            corridors = road_corridors(segs, ndefs, pack_of(defaults_dsf),
-                                       xplane_dir)
-    if network_dsf and network_dsf != defaults_dsf:
-        _, _, segs, ndefs = read_dsf(network_dsf, lat, lon, forests=False)
-        corridors = road_corridors(segs, ndefs, pack_of(network_dsf),
-                                   xplane_dir)
+    defaults, segs, ndefs = (read_dsf(defaults_dsf, lat, lon) if defaults_dsf
+                             else ({}, [], []))
+    if network_dsf != defaults_dsf:
+        _, segs, ndefs = read_dsf(network_dsf, lat, lon)
+    corridors = (road_corridors(segs, ndefs, pack_of(network_dsf), xplane_dir)
+                 if network_dsf else [])
+    leaf = {lt: [p for (d, _), v in defaults.items() if leaf_type(d) == lt
+                 for p in v] for lt in LEAF_TYPES}
+    leaf_defs = [d.rsplit("/", 1)[-1] for d, _ in defaults if leaf_type(d)]
+    # simHeaven's non-forest vegetation (orchards, vineyards, shrubs,
+    # wetland) is copied as is; our forests are kept out of it
+    special = {k: v for k, v in (read_dsf(special_dsf, lat, lon)[0].items()
+                                 if special_dsf else []) if not leaf_type(k[0])}
+    del defaults, segs
     UI.vprint(1, "  ", sum(map(len, leaf.values())), "default forests,",
-              len(corridors), "road segments")
+              len(corridors), "road segments,",
+              sum(map(len, special.values())), "other vegetation areas")
     took(t)
 
     t = stage("Building the leaf type map")
@@ -675,9 +683,11 @@ def build_forests(lat, lon):
     del landcover, types
     took(t)
 
-    t = stage("Cutting roads out of the forests")
+    t = stage("Cutting roads and other vegetation out of the forests")
+    cutters = corridors + list(shapely.make_valid(
+        [p for v in special.values() for p in v]))
     for lt in LEAF_TYPES:
-        polys = cut_corridors(forests[lt], corridors)
+        polys = cut_corridors(forests[lt], cutters)
         polys = [q for p in polys if p.area >= min_area
                  for q in split_polygon(p)]
         # splitting can leave slivers
@@ -692,10 +702,12 @@ def build_forests(lat, lon):
     to_deg = lambda c: numpy.column_stack((c[:, 0] / kx + lon,
                                            c[:, 1] / ky + lat))
     names = forest_def_names(leaf_defs, has_veglib)
-    layers = [(names[lt], [orient(p, 1.0) for p in shapely.transform(
-        numpy.array(v, dtype=object), to_deg)])
-        for lt, v in forests.items() if v]
-    dest = write_dsf(lat, lon, layers)
+    layers = [(names[lt], 255, v) for lt, v in forests.items()]
+    layers += [(d, density, v) for (d, density), v in special.items()]
+    dest = write_dsf(lat, lon, [
+        (d, density, [orient(p, 1.0) for p in shapely.transform(
+            numpy.array(v, dtype=object), to_deg)])
+        for d, density, v in layers if v])
     if dest is None:
         UI.exit_message_and_bottom_line()
         return None
