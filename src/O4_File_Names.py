@@ -30,6 +30,8 @@ Utils_dir = resource_path("Utils")
 Tile_dir = resource_path("Tiles")
 Tmp_dir = resource_path("tmp")
 Overlay_dir = resource_path("yOrtho4XP_Overlays")
+Landcover_dir = resource_path("Landcover_data")
+Forest_overlay_dir = resource_path("yOrtho4XP_Forests")
 
 ##############################################################################
 def short_latlon(lat, lon):

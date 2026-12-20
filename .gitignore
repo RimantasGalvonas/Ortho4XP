@@ -19,3 +19,6 @@ venv*/
 **/*.swp
 .last_gui_params.txt
 .DS_Store
+# Forest fill: WorldCover downloads and generated forest overlay pack
+Landcover_data/
+yOrtho4XP_Forests/
