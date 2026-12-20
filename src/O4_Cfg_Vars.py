@@ -292,9 +292,9 @@ cfg_tile_vars = {
     },
     "target_xplane": {
         "type": str,
-        "default": "XP12",
+        "default": "XP11",
         "values": ("XP12", "XP11"),
-        "hint": "X-Plane version the tiles are built for. XP12 is the original behaviour. XP11 reads the XP11 Global Scenery rasters by name (XP11 has no bathymetry raster, only elevation and sea_level) and forces the 'XP11 + bathy' water tech, since XP12 water does not exist in XP11.",
+        "hint": "X-Plane version the tiles are built for. XP12 is upstream Ortho4XP's behaviour. XP11 reads the XP11 Global Scenery rasters by name (XP11 has no bathymetry raster, only elevation and sea_level) and forces the 'XP11 + bathy' water tech, since XP12 water does not exist in XP11.",
     },
     "water_tech": {
         "type": str,
