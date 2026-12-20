@@ -7,6 +7,7 @@ Per tile:
   (simHeaven 8-network, else yOrtho4XP_Overlays, else Global Scenery),
 - leaf type (conifer/broadleaf/mixed) of each forest taken from the default
   X-Plane forests it overlaps (yOrtho4XP_Overlays, else Global Scenery),
+- thinner (town_density) where WorldCover shows built-up surroundings,
 - written with a whole-tile forest exclusion, so the default forests below
   are hidden.
 
@@ -27,7 +28,7 @@ import time
 import numpy
 import requests
 import shapely
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageFilter
 from shapely.geometry import box
 from shapely.geometry.polygon import orient
 
@@ -47,8 +48,8 @@ WORLDCOVER_URL = (
     "https://esa-worldcover.s3.eu-central-1.amazonaws.com/v200/2021/map/"
 )
 # WorldCover classes kept in the per-tile cutouts (everything else -> 0)
-LANDCOVER = {10: 1, 95: 1, 20: 2, 90: 3}  # tree, mangrove, shrub, wetland
-TREE = 1
+LANDCOVER = {10: 1, 95: 1, 20: 2, 90: 3, 50: 4}  # tree (+mangrove), shrub,
+TREE, BUILT = 1, 4                                # wetland, built-up
 
 min_area = 200.0  # m2, smaller forest patches are dropped
 # Edge smoothing tolerance: simplify_factor * sqrt(patch area), capped at
@@ -60,6 +61,12 @@ min_width = 1.0  # m, half the width of the narrowest part kept after cutting
 default_road_width = 8.0  # m, for network types whose width is unknown
 leaf_search_radius = 1000.0  # m, how far a default forest's type reaches
 mixed_band = 200.0  # m, width of the mixed strip where conifer meets broadleaf
+# Towns: WorldCover counts leafy streets and gardens as tree cover. Where at
+# least town_share of the surroundings (town_radius) is built-up, forests
+# get town_density instead of the full 255.
+town_radius = 150.0  # m
+town_share = 0.15
+town_density = 128
 type_cell = 5  # WorldCover pixels per leaf type map cell (~27 x 46 m at 55N)
 max_vertices = 4000  # per polygon, bigger ones are split
 max_holes = 128  # per polygon, DSF polygons allow at most 255 windings
@@ -133,7 +140,7 @@ def download_worldcover(lat, lon):
 
 def split_worldcover(src_file):
     """Cut a 3x3 degree WorldCover tile into compact 1x1 degree cutouts
-    (only the classes we use, 2 bits per pixel), then delete it."""
+    (only the classes we use, 3 bits per pixel), then delete it."""
     src = gdal.Open(src_file)
     gt = src.GetGeoTransform()
     n = int(round(1 / gt[1]))
@@ -150,7 +157,7 @@ def split_worldcover(src_file):
                                                         n, n)]
             ds = gdal.GetDriverByName("GTiff").Create(
                 out + ".part", n, n, 1, gdal.GDT_Byte,
-                ["COMPRESS=DEFLATE", "ZLEVEL=9", "NBITS=2", "TILED=YES"])
+                ["COMPRESS=DEFLATE", "ZLEVEL=9", "NBITS=3", "TILED=YES"])
             ds.SetGeoTransform((lon, 1 / n, 0, lat + 1, 0, -1 / n))
             ds.GetRasterBand(1).WriteArray(data)
             ds = None
@@ -263,9 +270,28 @@ def leaf_type_map(leaf, lat, n):
     return types
 
 
-def forest_polygons(tree, types, lat):
-    """{leaf type: [polygons in local metres]} of the tree cells of a 1x1
-    degree mask, split along the leaf type grid. Specks/pinholes below
+def town_map(landcover, cells, lat):
+    """cells x cells grid (like the leaf type map) of the built-up share of
+    the surroundings within town_radius, 0..255."""
+    kx, ky = metres_per_degree(lat)
+    c = landcover.shape[0] // cells
+    built = (landcover[:cells * c, :cells * c] == BUILT).reshape(
+        cells, c, cells, c).mean((1, 3))
+    radius = town_radius / ((kx + ky) / 2 / cells)
+    img = Image.fromarray((built * 255).astype(numpy.uint8))
+    return numpy.asarray(img.filter(ImageFilter.BoxBlur(radius)))
+
+
+def upscale(grid, n):
+    """A coarse 0..255 grid scaled up to n x n with smooth interpolation, so
+    borders become smooth curves instead of coarse staircases."""
+    return numpy.asarray(Image.fromarray(grid).resize((n, n),
+                                                      Image.BILINEAR))
+
+
+def forest_polygons(tree, types, town, lat):
+    """{(leaf type, in town): [polygons in local metres]} of the tree cells
+    of a 1x1 degree mask, split along the leaf type and town grids. Specks/pinholes below
     min_area are removed first, and the vectorization runs block by block:
     a connected forest network would otherwise become one polygon with
     millions of points and thousands of holes."""
@@ -279,14 +305,11 @@ def forest_polygons(tree, types, lat):
                      sieve_px, 8)
     labels = ds.GetRasterBand(1).ReadAsArray()
     ds = None
-    # Scale the leaf type grid up to the mask with smooth interpolation (per
-    # type, then the strongest wins): type borders become smooth curves that
-    # the simplification below flattens, instead of coarse staircases.
+    # Scale the leaf type grid up to the mask (per type, then the strongest
+    # wins), and the town grid the same way.
     best = winner = None
     for v in range(1, len(LEAF_TYPES) + 1):
-        share = numpy.asarray(Image.fromarray(
-            (types == v).astype(numpy.uint8) * 255).resize((n, n),
-                                                           Image.BILINEAR))
+        share = upscale((types == v).astype(numpy.uint8) * 255, n)
         if best is None:
             best, winner = share.copy(), numpy.full((n, n), v, numpy.uint8)
         else:
@@ -295,6 +318,8 @@ def forest_polygons(tree, types, lat):
             best[stronger] = share[stronger]
     labels *= winner
     del best, winner, share
+    labels[(upscale(town, n) >= 255 * town_share) & (labels > 0)] += \
+        len(LEAF_TYPES)
     # GDAL >= 3.11 has vector support in "MEM", older versions use "Memory"
     vdrv = ogr.GetDriverByName("MEM")
     if vdrv is None or not vdrv.GetMetadataItem("DCAP_VECTOR"):
@@ -328,9 +353,10 @@ def forest_polygons(tree, types, lat):
                      simplify_max)
     polys = shapely.make_valid(
         shapely.simplify(polys, tol, preserve_topology=True))
-    out = {lt: [] for lt in LEAF_TYPES}
+    out = {(lt, t): [] for t in (False, True) for lt in LEAF_TYPES}
     for g, v in zip(polys, values):
-        out[LEAF_TYPES[v - 1]] += polygons_of(g)
+        out[(LEAF_TYPES[(v - 1) % len(LEAF_TYPES)], v > len(LEAF_TYPES))] += \
+            polygons_of(g)
     return out
 
 
@@ -563,9 +589,11 @@ def write_dsf(lat, lon, layers):
                      "sim/north {}".format(lat + 1),
                      "sim/south {}".format(lat)):
             f.write("PROPERTY " + prop + "\n")
-        for name, _, _ in layers:
+        defs = list(dict.fromkeys(name for name, _, _ in layers))
+        for name in defs:
             f.write("POLYGON_DEF " + name + "\n")
-        for idx, (_, density, polys) in enumerate(layers):
+        for name, density, polys in layers:
+            idx = defs.index(name)
             for p in polys:
                 text = ["BEGIN_POLYGON %d %d 2\n" % (idx, density)]
                 for ring in (p.exterior, *p.interiors):
@@ -672,37 +700,43 @@ def build_forests(lat, lon):
               sum(map(len, special.values())), "other vegetation areas")
     took(t)
 
-    t = stage("Building the leaf type map")
-    types = leaf_type_map(leaf, lat, landcover.shape[0] // type_cell)
+    t = stage("Building the leaf type and town maps")
+    cells = landcover.shape[0] // type_cell
+    types = leaf_type_map(leaf, lat, cells)
+    town = town_map(landcover, cells, lat)
     del leaf
     took(t)
 
     t = stage("Building forest polygons")
     forests = forest_polygons((landcover == TREE).astype(numpy.uint8), types,
-                              lat)
-    del landcover, types
+                              town, lat)
+    del landcover, types, town
     took(t)
 
     t = stage("Cutting roads and other vegetation out of the forests")
     cutters = corridors + list(shapely.make_valid(
         [p for v in special.values() for p in v]))
-    for lt in LEAF_TYPES:
-        polys = cut_corridors(forests[lt], cutters)
+    for key in forests:
+        polys = cut_corridors(forests[key], cutters)
         polys = [q for p in polys if p.area >= min_area
                  for q in split_polygon(p)]
         # splitting can leave slivers
-        forests[lt] = [p for p in polys if p.area >= min_area]
-    total = sum(p.area for v in forests.values() for p in v)
+        forests[key] = [p for p in polys if p.area >= min_area]
+    area = {k: sum(p.area for p in v) for k, v in forests.items()}
+    total = sum(area.values()) or 1
     UI.vprint(1, "  ", sum(map(len, forests.values())), "forest polygons,",
-              ", ".join("%s %.0f%%" % (lt, 100 * sum(p.area for p in v)
-                                       / total) for lt, v in forests.items()))
+              ", ".join("%s %.0f%%" % (lt, 100 * (area[(lt, False)]
+                                                  + area[(lt, True)]) / total)
+                        for lt in LEAF_TYPES) + ", in towns %.0f%%"
+              % (100 * sum(v for (_, t), v in area.items() if t) / total))
     took(t)
 
     t = stage("Writing forest overlay DSF")
     to_deg = lambda c: numpy.column_stack((c[:, 0] / kx + lon,
                                            c[:, 1] / ky + lat))
     names = forest_def_names(leaf_defs, has_veglib)
-    layers = [(names[lt], 255, v) for lt, v in forests.items()]
+    layers = [(names[lt], town_density if t else 255, v)
+              for (lt, t), v in forests.items()]
     layers += [(d, density, v) for (d, density), v in special.items()]
     dest = write_dsf(lat, lon, [
         (d, density, [orient(p, 1.0) for p in shapely.transform(
