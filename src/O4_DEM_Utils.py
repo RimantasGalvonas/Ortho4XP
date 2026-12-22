@@ -1,5 +1,6 @@
 import os
 import io
+import re
 import time
 import requests
 import zipfile
@@ -29,9 +30,17 @@ available_sources = (
     'NED 1/3" (from USGS) - USA',
     "ALOS",
     "ALOS 3W30 (from OpenTopography) - NOW REQUIRES MANUAL DOWNLOAD",
+    "Sonny",
+    'Sonny LiDAR DTM 1" (sonny.4lima.de) - Europe',
 )
 
 global_sources = ("View", "SRTM", "ALOS")
+
+# Public Google Drive folder behind the 'Europe DTM 1"' link of sonny.4lima.de
+sonny_folder_url = (
+    "https://drive.google.com/embeddedfolderview"
+    "?id=0BxphPoRgwhnoWkRoTFhMbTM3RDA&resourcekey=0-wRe5bWl96pwvQ9tAfI9cQg"
+)
 
 ################################################################################
 class DEM:
@@ -795,6 +804,50 @@ def ensure_elevation(source, lat, lon, verbose=True):
                 out.write(r.content)
             except:
                 return 0
+    elif source == "Sonny":
+        out_filename = FNAMES.elevation_data(source, lat, lon)
+        if os.path.exists(out_filename):
+            UI.vprint(2, "   Recycling ", out_filename)
+            return 1
+        UI.vprint(1, "    Downloading ", out_filename, "from sonny.4lima.de.")
+        r = http_request(sonny_folder_url, source, verbose)
+        # one (file id, link, file name) per file in the folder
+        entries = re.findall(
+            r'id="entry-([^"]+)".*?href="([^"]*)".*?flip-entry-title">([^<]*)',
+            r.text if r else "",
+            re.DOTALL,
+        )
+        if not entries:
+            UI.lvprint(1, "    ERROR: could not list Sonny's Google Drive folder.")
+            return 0
+        tile_name = FNAMES.hem_latlon(lat, lon)
+        for (file_id, link, name) in entries:
+            if name == tile_name + ".zip":
+                break
+        else:
+            UI.lvprint(1, "    ERROR: Sonny's DTM does not cover", tile_name)
+            return 0
+        url = (
+            "https://drive.usercontent.google.com/download"
+            "?export=download&confirm=t&id=" + file_id
+        )
+        key = re.search(r"resourcekey=[\w-]+", link)
+        if key:
+            url += "&" + key.group()
+        r = http_request(url, source, verbose)
+        try:
+            with zipfile.ZipFile(io.BytesIO(r.content if r else b""), "r") as zip_ref:
+                data = zip_ref.read(tile_name + ".hgt")
+        except Exception as e:
+            # Google Drive answers with a web page when it refuses a download
+            UI.lvprint(
+                1, "    ERROR: could not download", tile_name, "from Sonny:", e
+            )
+            return 0
+        if not os.path.isdir(os.path.dirname(out_filename)):
+            os.makedirs(os.path.dirname(out_filename))
+        with open(out_filename, "wb") as out:
+            out.write(data)
     else:
         UI.vprint(1, "   ERROR: Unknown elevation source.")
         return 0
