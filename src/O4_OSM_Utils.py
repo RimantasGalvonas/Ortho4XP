@@ -3,6 +3,7 @@ import time
 import io
 import bz2
 import random
+import tarfile
 import requests
 import numpy
 from shapely import geometry, ops
@@ -35,6 +36,11 @@ def _load_overpass_servers() -> dict:
 
 
 overpass_servers = _load_overpass_servers()
+
+# sdoamy's preprocessed OSM server (credit to sdoamy, X-Plane.org forums): not
+# an Overpass server but a plain directory of ready-made OSM_data tiles
+PREPROCESSED = "sdoamy"
+preprocessed_url = overpass_servers.pop(PREPROCESSED, "")
 
 
 class OSM_layer:
@@ -425,6 +431,16 @@ def OSM_queries_to_OSM_layer(
                     if tag not in target_tags[osm_type]:
                         target_tags[osm_type].append(tag)
     cached_data_filename = FNAMES.osm_cached(lat, lon, cached_suffix)
+    if (
+        cached_suffix
+        and overpass_server_choice == PREPROCESSED
+        and not os.path.isfile(cached_data_filename)
+    ):
+        if not get_preprocessed_data(lat, lon, cached_data_filename):
+            # no fallback to Overpass: stop the whole build
+            UI.red_flag = True
+        if UI.red_flag:
+            return 0
     if cached_suffix and os.path.isfile(cached_data_filename):
         UI.vprint(1, "    * Recycling OSM data from", cached_data_filename)
         return osm_layer.update_dicosm(cached_data_filename, input_tags, target_tags)
@@ -507,6 +523,59 @@ def OSM_query_to_OSM_layer(
         osm_layer.update_dicosm(response, input_tags, target_tags)
         if cached_file_name:
             osm_layer.write_to_file(cached_file_name)
+    return 1
+
+
+def get_preprocessed_data(lat, lon, wanted_file):
+    """Fill the OSM cache of a tile from the preprocessed archives, keeping the
+    files already cached. Returns 0 if wanted_file could not be obtained."""
+    tile = FNAMES.short_latlon(lat, lon)
+    url = "/".join(
+        (
+            preprocessed_url.rstrip("/"),
+            FNAMES.round_latlon(lat, lon).replace("+", "%2B"),
+            tile.replace("+", "%2B") + ".tar.gz",
+        )
+    )
+    UI.vprint(1, "    * Downloading from sdoamy's preprocessed OSM server:", tile)
+    UI.vprint(3, url)
+    try:
+        r = requests.get(
+            url, timeout=60, headers={"User-Agent": f"Ortho4XP/{O4XP_VERSION}"}
+        )
+        r.raise_for_status()
+        files = {}
+        # read everything first, so that a damaged archive leaves no files
+        with tarfile.open(fileobj=io.BytesIO(r.content), mode="r:gz") as tar:
+            for member in tar:
+                name = os.path.basename(member.name)
+                if (
+                    member.isfile()
+                    and name.startswith(tile + "_")
+                    and name.endswith(".osm.bz2")
+                ):
+                    files[name] = tar.extractfile(member).read()
+        osm_dir = FNAMES.osm_dir(lat, lon)
+        os.makedirs(osm_dir, exist_ok=True)
+        for name, data in files.items():
+            path = os.path.join(osm_dir, name)
+            if not os.path.isfile(path):
+                with open(path + ".tmp", "wb") as f:
+                    f.write(data)
+                os.replace(path + ".tmp", path)
+        if not os.path.isfile(wanted_file):
+            raise FileNotFoundError(
+                os.path.basename(wanted_file) + " is not in the archive"
+            )
+    except Exception as e:
+        UI.lvprint(
+            0,
+            "ERROR: could not get OSM data for",
+            tile,
+            "from sdoamy's preprocessed OSM server, stopping.",
+            e,
+        )
+        return 0
     return 1
 
 

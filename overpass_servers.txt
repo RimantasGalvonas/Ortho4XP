@@ -4,3 +4,8 @@
 
 DE = https://overpass-api.de/api/interpreter
 KU = https://overpass.private.coffee/api/interpreter
+
+# sdoamy's preprocessed OSM server: ready-made OSM_data tiles, not an Overpass
+# server (keep the name "sdoamy"). Credit to sdoamy on the X-Plane.org forums:
+# https://forums.x-plane.org/forums/topic/351585-i-made-an-experimental-processing-of-osm-data-not-relying-on-overpass-servers/
+sdoamy = https://osm.cxk2525jntm.com/separately/

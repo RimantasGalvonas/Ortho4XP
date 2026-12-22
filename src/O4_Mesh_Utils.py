@@ -658,6 +658,9 @@ def build_mesh(tile):
 
     weight_array = numpy.ones((1001, 1001), dtype=numpy.float32)
     build_curv_tol_weight_map(tile, weight_array)
+    if UI.red_flag:
+        UI.exit_message_and_bottom_line()
+        return 0
     weight_array.tofile(weight_file)
     del weight_array
 

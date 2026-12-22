@@ -12,6 +12,8 @@ overpass_server_default = (
     "random" if len(overpass_server_keys) != 1
     else overpass_server_keys[0]
 )
+if OSM.preprocessed_url:
+    overpass_server_values = overpass_server_values + [OSM.PREPROCESSED]
 
 cfg_app_vars = {
     # App
@@ -34,7 +36,7 @@ cfg_app_vars = {
         "type": str,
         "default": overpass_server_default,
         "values": overpass_server_values,
-        "hint": "OSM Overpass server used to grab vector data. Servers are specified in overpass_servers.txt.",
+        "hint": "OSM Overpass server used to grab vector data. Servers are specified in overpass_servers.txt. 'sdoamy' is sdoamy's preprocessed OSM server, not an Overpass server: it downloads ready-made tiles (a snapshot, not live OSM data), and stops the build with an error if a tile cannot be downloaded. Credit to sdoamy on the X-Plane.org forums: https://forums.x-plane.org/forums/topic/351585-i-made-an-experimental-processing-of-osm-data-not-relying-on-overpass-servers/",
     },
     "skip_downloads": {
         "module": "TILE",
