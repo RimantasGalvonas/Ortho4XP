@@ -546,7 +546,7 @@ def cut_corridors(polys, corridors):
     """Remove the corridors from the polygons, then the parts narrower than
     2 * min_width they leave (slivers, necks): those would self-intersect
     once DSF rounds the coordinates (~1-1.5 m)."""
-    if not corridors:
+    if not corridors or not polys:  # STRtree.query fails on an empty list
         return polys
     tree = shapely.STRtree(corridors)
     hits = {}
