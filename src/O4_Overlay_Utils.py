@@ -31,6 +31,20 @@ else:
     dsftool_cmd = os.path.join(FNAMES.Utils_dir, "lin", "DSFTool ")
 
 ################################################################################
+def find_global_scenery_dsf(lat, lon):
+    """Path of the tile's DSF in custom_overlay_src, its alternate or X-Plane's
+    demo areas. If there is none, the (missing) path in custom_overlay_src."""
+    # X-Plane keeps the tiles of its demo areas (e.g. Seattle) only in
+    # "X-Plane 1x Demo Areas", next to "X-Plane 1x Global Scenery"
+    parent, name = os.path.split(os.path.normpath(custom_overlay_src))
+    demo_src = os.path.join(parent, name.replace("Global Scenery", "Demo Areas"))
+    files = [
+        os.path.join(src, "Earth nav data", FNAMES.long_latlon(lat, lon) + ".dsf")
+        for src in (custom_overlay_src, custom_overlay_src_alternate, demo_src)
+    ]
+    return next(filter(os.path.exists, files), files[0])
+
+################################################################################
 def build_overlay(lat, lon):
     if UI.is_working:
         return 0
@@ -43,17 +57,7 @@ def build_overlay(lat, lon):
         + FNAMES.short_latlon(lat, lon)
         + " : \n--------\n",
     )
-    file_to_sniff = os.path.join(
-        custom_overlay_src,
-        "Earth nav data",
-        FNAMES.long_latlon(lat, lon) + ".dsf",
-        )
-    if not os.path.exists(file_to_sniff):
-        file_to_sniff = os.path.join(
-        custom_overlay_src_alternate,
-        "Earth nav data",
-        FNAMES.long_latlon(lat, lon) + ".dsf",
-        )
+    file_to_sniff = find_global_scenery_dsf(lat, lon)
     if not os.path.exists(file_to_sniff):
         UI.exit_message_and_bottom_line(
             "   ERROR: file ",
