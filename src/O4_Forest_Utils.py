@@ -7,7 +7,9 @@ Per tile:
   (simHeaven 8-network, else yOrtho4XP_Overlays, else Global Scenery),
 - leaf type (conifer/broadleaf/mixed) of each forest taken from the default
   X-Plane forests it overlaps (yOrtho4XP_Overlays, else Global Scenery),
-- thinner (town_density) where WorldCover shows built-up surroundings,
+- density from the climate in the names of the default forests, from how
+  wooded the surroundings are, from the slope direction in dry climates (if
+  the tile's elevation data is on disk), and lower in towns,
 - written with a whole-tile forest exclusion, so the default forests below
   are hidden.
 
@@ -32,6 +34,7 @@ from PIL import Image, ImageDraw, ImageFilter
 from shapely.geometry import box
 from shapely.geometry.polygon import orient
 
+import O4_DEM_Utils as DEM
 import O4_File_Names as FNAMES
 import O4_Overlay_Utils as OVL
 import O4_UI_Utils as UI
@@ -61,12 +64,36 @@ min_width = 1.0  # m, half the width of the narrowest part kept after cutting
 default_road_width = 8.0  # m, for network types whose width is unknown
 leaf_search_radius = 1000.0  # m, how far a default forest's type reaches
 mixed_band = 200.0  # m, width of the mixed strip where conifer meets broadleaf
+# Forest density (0-255) outside towns by climate, estimates compared with
+# Hansen tree cover data. X-Plane's default vegetation names end in a moisture
+# class and may be marked sparse, e.g. coni_sp_tmp_sdry.for.
+# (moisture, sparse): (in open land, deep in a forest, slope)
+# slope: in dry climates shady slopes (facing north, south of the equator
+# south) are much more wooded than sunny ones. Added at a vertical shady
+# slope, subtracted at a sunny one, less at gentler ones (~34% at 20 degrees).
+climate_density = {
+    ("dry", False): (0, 85, 160), ("dry", True): (0, 25, 160),
+    ("sdry", False): (150, 230, 0), ("sdry", True): (0, 150, 160),
+    ("wet", False): (200, 255, 0), ("wet", True): (120, 230, 0),
+    ("rain", False): (200, 255, 0), ("rain", True): (120, 230, 0),
+}
+no_climate_density = (200, 255, 0)  # no default vegetation to go by
+climate_cells = 400  # climate map cells per tile side (~180 x 280 m at 55N)
+climate_blur = 3  # cells, softens the borders between climates
+# "Open land" is at most, "deep in a forest" at least this share of trees
+# within open_radius.
+open_radius = 500.0  # m
+open_shares = (0.2, 0.8)
+slope_cells = 1200  # slope map cells per tile side (~50 x 90 m at 55N)
+# Elevation sources to look for on disk, the first one found is used
+slope_sources = ("Sonny", "NED1", "ALOS", "SRTM", "View", "NED1/3")
 # Towns: WorldCover counts leafy streets and gardens as tree cover. Where at
-# least town_share of the surroundings (town_radius) is built-up, forests
-# get town_density instead of the full 255.
+# least town_share of the surroundings (town_radius) is built-up, a density of
+# 0..255 is squeezed into the range town_density.
 town_radius = 150.0  # m
 town_share = 0.15
-town_density = 128
+town_density = (48, 128)
+density_levels = (45, 70, 100, 140, 190, 255)  # densities are rounded to these
 type_cell = 5  # WorldCover pixels per leaf type map cell (~27 x 46 m at 55N)
 max_vertices = 4000  # per polygon, bigger ones are split
 max_holes = 128  # per polygon, DSF polygons allow at most 255 windings
@@ -230,6 +257,35 @@ def dilate(mask, rx, ry):
     return out
 
 
+def paint(shapes, lat, n):
+    """n x n grid of the tile with the (polygon, value) shapes painted on it
+    one after the other, 0 elsewhere."""
+    kx, ky = metres_per_degree(lat)
+    img = Image.new("L", (n, n), 0)
+    draw = ImageDraw.Draw(img)
+    for p, v in shapes:
+        for ring, fill in ((p.exterior, v), *((h, 0) for h in p.interiors)):
+            draw.polygon([(x / kx * n, (1 - y / ky) * n)
+                          for x, y in ring.coords], fill=fill)
+    return numpy.array(img)
+
+
+def fill_gaps(grid, steps):
+    """Fill the 0 cells from their neighbours, i.e. with the nearest value at
+    most that many steps away. Works in place."""
+    for _ in range(steps):
+        if grid.all() or not grid.any():
+            break
+        for dst, src in (((slice(1, None),), (slice(None, -1),)),
+                         ((slice(None, -1),), (slice(1, None),)),
+                         ((slice(None), slice(1, None)),
+                          (slice(None), slice(None, -1))),
+                         ((slice(None), slice(None, -1)),
+                          (slice(None), slice(1, None)))):
+            empty = grid[dst] == 0
+            grid[dst][empty] = grid[src][empty]
+
+
 def leaf_type_map(leaf, lat, n):
     """n x n leaf type grid of the tile (values: index in LEAF_TYPES + 1):
     the default forests painted on it, gaps filled with the nearest type
@@ -238,28 +294,11 @@ def leaf_type_map(leaf, lat, n):
     if not any(leaf.values()):
         return numpy.full((n, n), LEAF_TYPES.index("mixed") + 1, numpy.uint8)
     kx, ky = metres_per_degree(lat)
-    img = Image.new("L", (n, n), 0)
-    draw = ImageDraw.Draw(img)
-    for v, lt in enumerate(LEAF_TYPES, 1):
-        for p in leaf[lt]:
-            for ring, fill in ((p.exterior, v), *((h, 0) for h in p.interiors)):
-                draw.polygon([(x / kx * n, (1 - y / ky) * n)
-                              for x, y in ring.coords], fill=fill)
-    types = numpy.array(img)
+    types = paint([(p, v) for v, lt in enumerate(LEAF_TYPES, 1)
+                   for p in leaf[lt]], lat, n)
     most_common = numpy.bincount(types.ravel(), minlength=4)[1:].argmax() + 1
-    # Fill the gaps (forests that are not in the default data) step by step
-    # from their neighbours, i.e. with the nearest default forest's type.
-    for _ in range(int(leaf_search_radius / (min(kx, ky) / n))):
-        for dst, src in (((slice(1, None),), (slice(None, -1),)),
-                         ((slice(None, -1),), (slice(1, None),)),
-                         ((slice(None), slice(1, None)),
-                          (slice(None), slice(None, -1))),
-                         ((slice(None), slice(None, -1)),
-                          (slice(None), slice(1, None)))):
-            empty = types[dst] == 0
-            types[dst][empty] = types[src][empty]
-        if types.all():
-            break
+    # Forests that are not in the default data get the nearest one's type
+    fill_gaps(types, int(leaf_search_radius / (min(kx, ky) / n)))
     types[types == 0] = most_common
     coni, broad = (types == LEAF_TYPES.index(lt) + 1 for lt in ("coni",
                                                                 "broad"))
@@ -270,31 +309,113 @@ def leaf_type_map(leaf, lat, n):
     return types
 
 
-def town_map(landcover, cells, lat):
-    """cells x cells grid (like the leaf type map) of the built-up share of
-    the surroundings within town_radius, 0..255."""
-    kx, ky = metres_per_degree(lat)
-    c = landcover.shape[0] // cells
-    built = (landcover[:cells * c, :cells * c] == BUILT).reshape(
-        cells, c, cells, c).mean((1, 3))
-    radius = town_radius / ((kx + ky) / 2 / cells)
-    img = Image.fromarray((built * 255).astype(numpy.uint8))
-    return numpy.asarray(img.filter(ImageFilter.BoxBlur(radius)))
-
-
 def upscale(grid, n):
-    """A coarse 0..255 grid scaled up to n x n with smooth interpolation, so
-    borders become smooth curves instead of coarse staircases."""
+    """A coarse grid scaled up to n x n with smooth interpolation, so borders
+    become smooth curves instead of coarse staircases."""
     return numpy.asarray(Image.fromarray(grid).resize((n, n),
                                                       Image.BILINEAR))
 
 
-def forest_polygons(tree, types, town, lat):
-    """{(leaf type, in town): [polygons in local metres]} of the tree cells
-    of a 1x1 degree mask, split along the leaf type and town grids. Specks/pinholes below
-    min_area are removed first, and the vectorization runs block by block:
-    a connected forest network would otherwise become one polygon with
-    millions of points and thousands of holes."""
+def share_map(mask, cells, lat, radius):
+    """cells x cells grid (like the leaf type map) of the share of the mask
+    in the surroundings within radius (m), 0..255."""
+    kx, ky = metres_per_degree(lat)
+    c = mask.shape[0] // cells
+    share = mask[:cells * c, :cells * c].reshape(cells, c, cells, c).mean(
+        (1, 3))
+    img = Image.fromarray((share * 255).astype(numpy.uint8))
+    return numpy.asarray(img.filter(ImageFilter.BoxBlur(
+        radius / ((kx + ky) / 2 / cells))))
+
+
+def climate_of(forest_def):
+    """(moisture, sparse) of a default vegetation definition, None if its
+    name does not tell. Shrubland counts as sparse."""
+    base = forest_def.rsplit("/", 1)[-1].rsplit(".", 1)[0]
+    climate = (base.rsplit("_", 1)[-1],
+               "_sp_" in base or base.startswith(("shrb_", "sparse_")))
+    return climate if climate in climate_density else None
+
+
+def shade_map(lat, lon, n):
+    """n x n grid of how much the ground faces away from the sun, -1..1, from
+    the elevation data on disk. None if there is none for the whole tile."""
+    path = next(filter(os.path.exists, (FNAMES.elevation_data(s, lat, lon)
+                                        for s in slope_sources)), None)
+    if path is None:
+        return None
+    # extent in degrees from the SW corner, at the centres of the outer pixels
+    _, x0, y0, x1, y1, nodata, nx, ny, alt = DEM.read_elevation_from_file(
+        path, lat, lon)
+    if (max(x0, y0, 1 - x1, 1 - y1) > 0.001
+            or not DEM.fill_nodata_values_with_nearest_neighbor(alt, nodata)):
+        return None
+    px, py = (nx - 1) / (x1 - x0), (ny - 1) / (y1 - y0)
+    area = (max(0, -x0 * px), max(0, (y1 - 1) * py),
+            min(nx, (1 - x0) * px + 1), min(ny, y1 * py + 1))
+    alt = numpy.asarray(Image.fromarray(alt).resize(
+        (slope_cells, slope_cells), Image.BOX, box=area))
+    kx, ky = metres_per_degree(lat)
+    # rows go south: rising southwards means facing north
+    south, east = numpy.gradient(alt, ky / slope_cells, kx / slope_cells)
+    shade = south / numpy.sqrt(1 + south ** 2 + east ** 2)
+    # weaker near the equator, reversed south of it
+    shade *= max(-1, min(1, (lat + 0.5) / 30))
+    return upscale(shade.astype(numpy.float32), n)
+
+
+def climate_maps(defaults, lat, n):
+    """The three columns of climate_density as n x n grids, from the climate of
+    the nearest default vegetation."""
+    climates = list(climate_density)
+    shapes = [(p, climates.index(climate_of(d)) + 1)
+              for (d, _), polys in defaults.items() if climate_of(d)
+              for p in polys]
+    # big ones first, so that smaller ones in their holes stay visible
+    shapes.sort(key=lambda shape: -shape[0].area)
+    grid = paint(shapes, lat, climate_cells)
+    fill_gaps(grid, 2 * climate_cells)
+    table = numpy.array([no_climate_density, *climate_density.values()],
+                        numpy.uint8)
+    blur = ImageFilter.BoxBlur(climate_blur)
+    return [upscale(numpy.asarray(Image.fromarray(column[grid]).filter(blur)),
+                    n).astype(numpy.float32) for column in table.T]
+
+
+def density_level_map(defaults, landcover, lat, lon):
+    """Grid (like landcover) of the forest density, as an index in
+    density_levels: the climate gives a range, the share of trees around the
+    place in it, slopes move it up or down and towns squeeze it."""
+    n = landcover.shape[0]
+    cells = n // type_cell
+    in_open, in_forest, slope = climate_maps(defaults, lat, cells)
+    wooded = share_map(landcover == TREE, cells, lat, open_radius) / 255
+    density = in_open + (in_forest - in_open) * numpy.clip(
+        (wooded - open_shares[0]) / (open_shares[1] - open_shares[0]), 0, 1)
+    shade = shade_map(lat, lon, cells)
+    if shade is None:
+        UI.vprint(1, "   No usable elevation data on disk, slopes are ignored")
+    else:
+        density += slope * shade
+    density = upscale(numpy.clip(density, 0, 255).astype(numpy.uint8), n)
+    town = upscale(share_map(landcover == BUILT, cells, lat, town_radius), n)
+
+    def nearest_level(values):
+        return numpy.abs(values[:, None] - numpy.array(density_levels)).argmin(
+            1).astype(numpy.uint8)
+
+    in_town = nearest_level(numpy.linspace(*town_density, 256))
+    outside = nearest_level(numpy.arange(256))
+    return numpy.where(town >= 255 * town_share, in_town[density],
+                       outside[density])
+
+
+def forest_polygons(tree, types, levels, lat):
+    """{(leaf type, density): [polygons in local metres]} of the tree cells of
+    a 1x1 degree mask, split along the leaf type and density level grids.
+    Specks/pinholes below min_area are removed first, and the vectorization
+    runs block by block: a connected forest network would otherwise become one
+    polygon with millions of points and thousands of holes."""
     kx, ky = metres_per_degree(lat)
     n = tree.shape[0]
     sieve_px = max(2, int(math.ceil(min_area / ((kx / n) * (ky / n)))))
@@ -306,7 +427,7 @@ def forest_polygons(tree, types, town, lat):
     labels = ds.GetRasterBand(1).ReadAsArray()
     ds = None
     # Scale the leaf type grid up to the mask (per type, then the strongest
-    # wins), and the town grid the same way.
+    # wins).
     best = winner = None
     for v in range(1, len(LEAF_TYPES) + 1):
         share = upscale((types == v).astype(numpy.uint8) * 255, n)
@@ -316,10 +437,9 @@ def forest_polygons(tree, types, town, lat):
             stronger = share > best
             winner[stronger] = v
             best[stronger] = share[stronger]
-    labels *= winner
+    # label = leaf type + number of leaf types * density level
+    labels *= winner + len(LEAF_TYPES) * levels
     del best, winner, share
-    labels[(upscale(town, n) >= 255 * town_share) & (labels > 0)] += \
-        len(LEAF_TYPES)
     # GDAL >= 3.11 has vector support in "MEM", older versions use "Memory"
     vdrv = ogr.GetDriverByName("MEM")
     if vdrv is None or not vdrv.GetMetadataItem("DCAP_VECTOR"):
@@ -353,10 +473,10 @@ def forest_polygons(tree, types, town, lat):
                      simplify_max)
     polys = shapely.make_valid(
         shapely.simplify(polys, tol, preserve_topology=True))
-    out = {(lt, t): [] for t in (False, True) for lt in LEAF_TYPES}
+    out = {(lt, d): [] for d in density_levels for lt in LEAF_TYPES}
     for g, v in zip(polys, values):
-        out[(LEAF_TYPES[(v - 1) % len(LEAF_TYPES)], v > len(LEAF_TYPES))] += \
-            polygons_of(g)
+        level, lt = divmod(v - 1, len(LEAF_TYPES))
+        out[(LEAF_TYPES[lt], density_levels[level])] += polygons_of(g)
     return out
 
 
@@ -694,23 +814,22 @@ def build_forests(lat, lon):
     # wetland) is copied as is; our forests are kept out of it
     special = {k: v for k, v in (read_dsf(special_dsf, lat, lon)[0].items()
                                  if special_dsf else []) if not leaf_type(k[0])}
-    del defaults, segs
+    del segs
     UI.vprint(1, "  ", sum(map(len, leaf.values())), "default forests,",
               len(corridors), "road segments,",
               sum(map(len, special.values())), "other vegetation areas")
     took(t)
 
-    t = stage("Building the leaf type and town maps")
-    cells = landcover.shape[0] // type_cell
-    types = leaf_type_map(leaf, lat, cells)
-    town = town_map(landcover, cells, lat)
-    del leaf
+    t = stage("Building the leaf type and density maps")
+    types = leaf_type_map(leaf, lat, landcover.shape[0] // type_cell)
+    levels = density_level_map(defaults, landcover, lat, lon)
+    del leaf, defaults
     took(t)
 
     t = stage("Building forest polygons")
     forests = forest_polygons((landcover == TREE).astype(numpy.uint8), types,
-                              town, lat)
-    del landcover, types, town
+                              levels, lat)
+    del landcover, types, levels
     took(t)
 
     t = stage("Cutting roads and other vegetation out of the forests")
@@ -725,18 +844,18 @@ def build_forests(lat, lon):
     area = {k: sum(p.area for p in v) for k, v in forests.items()}
     total = sum(area.values()) or 1
     UI.vprint(1, "  ", sum(map(len, forests.values())), "forest polygons,",
-              ", ".join("%s %.0f%%" % (lt, 100 * (area[(lt, False)]
-                                                  + area[(lt, True)]) / total)
-                        for lt in LEAF_TYPES) + ", in towns %.0f%%"
-              % (100 * sum(v for (_, t), v in area.items() if t) / total))
+              ", ".join("%s %.0f%%" % (lt, 100 * sum(
+                  area[(lt, d)] for d in density_levels) / total)
+                        for lt in LEAF_TYPES))
+    UI.vprint(1, "   Density:", ", ".join("%d: %.0f%%" % (d, 100 * sum(
+        area[(lt, d)] for lt in LEAF_TYPES) / total) for d in density_levels))
     took(t)
 
     t = stage("Writing forest overlay DSF")
     to_deg = lambda c: numpy.column_stack((c[:, 0] / kx + lon,
                                            c[:, 1] / ky + lat))
     names = forest_def_names(leaf_defs, has_veglib)
-    layers = [(names[lt], town_density if t else 255, v)
-              for (lt, t), v in forests.items()]
+    layers = [(names[lt], d, v) for (lt, d), v in forests.items()]
     layers += [(d, density, v) for (d, density), v in special.items()]
     dest = write_dsf(lat, lon, [
         (d, density, [orient(p, 1.0) for p in shapely.transform(
