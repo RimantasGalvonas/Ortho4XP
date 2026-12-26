@@ -1766,6 +1766,7 @@ class Ortho4XP_Earth_Preview(tk.Toplevel):
         "Jpeg imagery",
         "Tile (whole)",
         "Tile (textures)",
+        "Tile (all but settings)",
     ]
     list_do_ckbtn = [
         "Assemble vector data",
@@ -2571,10 +2572,14 @@ class Ortho4XP_Earth_Preview(tk.Toplevel):
                 data_deleted = self.delete_tile_whole(lat, lon)
             if self.v_["Tile (textures)"].get() and not self.grouped:
                 data_deleted = self.delete_tile_textures(lat, lon)
+            if self.v_["Tile (all but settings)"].get() and not self.grouped:
+                data_deleted = self.delete_tile_but_settings(lat, lon)
         if data_deleted:
             UI.vprint(1, "Selected cached data removed.")
         else:
             UI.vprint(1, "No cached data found.")
+        if self.v_["Tile (all but settings)"].get():
+            self.refresh()
         return
 
     def delete_osm_data(self, lat: int, lon: int) -> None:
@@ -2687,6 +2692,46 @@ class Ortho4XP_Earth_Preview(tk.Toplevel):
             )
         except Exception as e:
             UI.vprint(3, e)
+
+    def delete_tile_but_settings(self, lat: int, lon: int) -> bool:
+        """Delete all tile data except its config files, and its overlay and
+        forest DSFs, also from Custom Scenery."""
+        build_dir = FNAMES.build_dir(lat, lon, self.custom_build_dir)
+        to_delete = []
+        if os.path.isdir(build_dir):
+            to_delete = [
+                os.path.join(build_dir, name)
+                for name in os.listdir(build_dir)
+                if not name.endswith((".cfg", ".cfg.bak"))
+            ]
+        for overlay_dir in self.overlay_dirs.values():
+            to_delete.append(FNAMES.dsf_file(overlay_dir, lat, lon))
+            if CFG.custom_scenery_dir:
+                to_delete.append(
+                    FNAMES.dsf_file(self.game_dir(overlay_dir), lat, lon)
+                )
+        data_deleted = False
+        for path in to_delete:
+            try:
+                if os.path.isdir(path):
+                    shutil.rmtree(path)
+                else:
+                    os.remove(path)
+                data_deleted = True
+            except FileNotFoundError:
+                pass
+            except Exception as e:
+                # Typically a file in use by X-Plane, still delete the others
+                UI.vprint(1, "Could not delete", path, ":", e)
+                _LOGGER.exception(e)
+        # The link to the tile is useless without its DSF
+        if os.path.isdir(build_dir) and (lat, lon) in self.dico_tiles_done:
+            try:
+                self.remove_symlink(lat, lon)
+            except OSError as e:
+                UI.vprint(1, e)
+                _LOGGER.exception(e)
+        return data_deleted
 
     def select_tile(self, event):
         """Set active tile."""
