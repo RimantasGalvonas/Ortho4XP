@@ -1,4 +1,5 @@
 import ast
+import glob
 import logging
 import os
 import sys
@@ -1666,6 +1667,7 @@ class Ortho4XP_Minimap:
     height = bottom - top
     opacity = 0.65
     dot_color = (0, 0, 255, 140)
+    incomplete_color = (90, 90, 90, 170)
 
     def __init__(self, canvas, zoomlevel, move_map):
         self.canvas = canvas
@@ -1695,15 +1697,21 @@ class Ortho4XP_Minimap:
         canvas.bind_class(tag, "<B1-Motion>", self.drag)
         canvas.bind("<Configure>", lambda event: self.update())
 
-    def show_tiles(self, tiles):
-        """Put a dot on each of the (lat, lon) tiles."""
+    def show_tiles(self, tiles, incomplete=()):
+        """Put a dot on each of the (lat, lon) tiles, grey if incomplete."""
         dots = Image.new("RGBA", self.world.size)
         draw = ImageDraw.Draw(dots)
-        for (lat, lon) in tiles:
+        # The dots of neighbours overlap, draw the complete ones last
+        for (lat, lon) in sorted(tiles, key=lambda t: t not in incomplete):
             (x, y) = GEO.wgs84_to_pix(lat + 0.5, lon + 0.5, self.zoomlevel)
             x = int(x / self.scale)
             y = int(y / self.scale) - self.top
-            draw.rectangle((x - 1, y - 1, x + 1, y + 1), fill=self.dot_color)
+            color = (
+                self.incomplete_color
+                if (lat, lon) in incomplete
+                else self.dot_color
+            )
+            draw.rectangle((x - 1, y - 1, x + 1, y + 1), fill=color)
         photo = ImageTk.PhotoImage(Image.alpha_composite(self.world, dots))
         self.canvas.itemconfig(self.picture, image=photo)
         self.photo = photo  # or it would be garbage collected
@@ -1769,6 +1777,14 @@ class Ortho4XP_Earth_Preview(tk.Toplevel):
         "Override tile configs",
     ]
 
+    # Short names shown on the map, in build order
+    steps = ("vect", "mesh", "mask", "img", "ovl", "forest")
+    # Those whose result goes to a scenery package shared by all tiles
+    overlay_dirs = {
+        "ovl": FNAMES.Overlay_dir,
+        "forest": FNAMES.Forest_overlay_dir,
+    }
+
     canvas_min_x = 900
     canvas_min_y = 700
 
@@ -1785,6 +1801,8 @@ class Ortho4XP_Earth_Preview(tk.Toplevel):
         # Constants/Variable
         self.dico_tiles_todo = {}
         self.dico_tiles_done = {}
+        self.incomplete = set()
+        self.details_tile = None
         self.v_ = {}
         for item in self.list_del_ckbtn + self.list_do_ckbtn:
             self.v_[item] = tk.IntVar()
@@ -1882,6 +1900,7 @@ class Ortho4XP_Earth_Preview(tk.Toplevel):
         tk.Label(
             self.frame_left,
             text="B2-click+hold: Move map\n" + \
+                 "B1: Show steps done\n" + \
                  "B1-double-click: Select active\n" + \
                  "Shift+B1: Select multiple tiles\nCtrl+B1: Link in Custom Scenery\n" + \
                  "O: Link overlays in Custom Scenery",
@@ -1931,6 +1950,7 @@ class Ortho4XP_Earth_Preview(tk.Toplevel):
             self.canvas.bind("<Control-ButtonPress-2>", self.delPol)
         self.canvas.bind("<ButtonPress-3>", self.scroll_start)
         self.canvas.bind("<B3-Motion>", self.scroll_move)
+        self.canvas.bind("<ButtonPress-1>", self.click_tile)
         self.canvas.bind("<Double-Button-1>", self.select_tile)
         self.canvas.bind("<Shift-ButtonPress-1>", self.add_tile)
         self.canvas.bind("<Control-ButtonPress-1>", self.toggle_to_custom)
@@ -2124,137 +2144,312 @@ class Ortho4XP_Earth_Preview(tk.Toplevel):
         }
         try:
             self._preview_existing_tiles_inner(dico_color)
-            self.minimap.show_tiles(self.dico_tiles_done)
+            self.minimap.show_tiles(self.dico_tiles_done, self.incomplete)
             # Keep these above the tiles just drawn
             self.canvas.tag_raise("airports")
             self.canvas.tag_raise("minimap")
+            if self.details_tile:
+                self.show_details(*self.details_tile)
         except tk.TclError:
             pass
+
+    def find_tiles(self):
+        """Return {(lat, lon): directory name} of the tiles which have a
+        directory, or masks, overlays or forests."""
+        with_dsf = {}
+        without_dsf = {}
+        for dir_name in os.listdir(self.working_dir):
+            path = os.path.join(self.working_dir, dir_name)
+            if "XP_" not in dir_name or not os.path.isdir(path):
+                continue
+            try:
+                lat = int(dir_name.split("XP_")[1][:3])
+                lon = int(dir_name.split("XP_")[1][3:7])
+            except ValueError:
+                continue
+            # With the enlarged acceptance rule for directory name there might
+            # be more than one for the same tile, keep the first encountered.
+            has_dsf = os.path.isfile(FNAMES.dsf_file(path, lat, lon))
+            found = with_dsf if has_dsf else without_dsf
+            found.setdefault((lat, lon), dir_name)
+        tiles = {**without_dsf, **with_dsf}
+        # These are kept outside of the tile directories
+        roots = [(FNAMES.Mask_dir, "*")]
+        for path in self.overlay_dirs.values():
+            roots.append((os.path.join(path, "Earth nav data"), "*.dsf"))
+            if CFG.custom_scenery_dir:
+                path = self.game_dir(path)
+                roots.append((os.path.join(path, "Earth nav data"), "*.dsf"))
+        for root, pattern in roots:
+            for path in glob.glob(
+                os.path.join(glob.escape(root), "*", pattern)
+            ):
+                name = os.path.basename(path)
+                try:
+                    (lat, lon) = (int(name[:3]), int(name[3:7]))
+                except ValueError:
+                    continue
+                tiles.setdefault((lat, lon), FNAMES.tile_dir(lat, lon))
+        return tiles
+
+    def game_dir(self, overlay_dir):
+        """Where overlay_dir is once linked or copied to Custom Scenery."""
+        return os.path.join(
+            CFG.custom_scenery_dir, os.path.basename(overlay_dir)
+        )
+
+    def build_dir(self, lat, lon):
+        """Directory of a tile shown on the map."""
+        if self.grouped:
+            return self.working_dir
+        return os.path.join(
+            self.working_dir, self.dico_tiles_done[(lat, lon)][-1]
+        )
+
+    def steps_state(self, build_dir, lat, lon):
+        """Return the steps which have left their result on disk, and those
+        whose result is still to be copied to Custom Scenery."""
+
+        def date(path):
+            return os.path.getmtime(path) if os.path.isfile(path) else 0
+
+        dsf = os.path.isfile(FNAMES.dsf_file(build_dir, lat, lon))
+        # Depending on cleaning_level the files of the first steps may be gone
+        mesh = dsf or os.path.isfile(FNAMES.mesh_file(build_dir, lat, lon))
+        vect = mesh or os.path.isfile(
+            os.path.join(
+                build_dir, "Data" + FNAMES.short_latlon(lat, lon) + ".poly"
+            )
+        )
+        # Tiles which need no masks have an empty directory
+        mask = os.path.isdir(FNAMES.mask_dir(lat, lon))
+        results = {"vect": vect, "mesh": mesh, "mask": mask, "img": dsf}
+        to_copy = []
+        for step, overlay_dir in self.overlay_dirs.items():
+            built = date(FNAMES.dsf_file(overlay_dir, lat, lon))
+            in_game = 0
+            if CFG.custom_scenery_dir:
+                in_game = date(
+                    FNAMES.dsf_file(self.game_dir(overlay_dir), lat, lon)
+                )
+                # Some file systems round the date of the copy to 2 seconds
+                if built > in_game + 2:
+                    to_copy.append(step)
+            results[step] = built or in_game
+        return ([step for step in self.steps if results[step]], to_copy)
+
+    def steps_text(self, done, to_copy):
+        """Describe what an incomplete tile lacks in the shortest way, tiles
+        are small."""
+        if not done:
+            return "settings only"
+        missing = [step for step in self.steps if step not in done]
+        if not missing:
+            return "copy: " + " ".join(to_copy)
+        if len(missing) <= len(done):
+            return "no: " + " ".join(missing)
+        return "only: " + " ".join(done)
+
+    def click_tile(self, event):
+        x = self.canvas.canvasx(event.x)
+        y = self.canvas.canvasy(event.y)
+        (lat, lon) = [floor(t) for t in GEO.pix_to_wgs84(x, y, self.earthzl)]
+        self.show_details(lat, lon)
+
+    def show_details(self, lat, lon):
+        """List the steps of a tile next to it, or hide the list if the map
+        has no such tile."""
+        canvas = self.canvas
+        canvas.delete("details")
+        self.details_tile = None
+        if (lat, lon) not in self.dico_tiles_done:
+            return
+        self.details_tile = (lat, lon)
+        (done, to_copy) = self.steps_state(self.build_dir(lat, lon), lat, lon)
+        notes = {}
+        if "mask" in done and not os.listdir(FNAMES.mask_dir(lat, lon)):
+            notes["mask"] = " (empty folder: none needed, or interrupted)"
+        for step in to_copy:
+            notes[step] = " (to be copied to Custom Scenery)"
+        lines = [FNAMES.short_latlon(lat, lon)]
+        # The checkboxes of the batch build are the steps in the same order
+        for step, name in zip(self.steps, self.list_do_ckbtn):
+            mark = "\u2713" if step in done else "\u2717"
+            lines.append(mark + " " + name + notes.get(step, ""))
+        [x0, y0] = GEO.wgs84_to_pix(lat + 1, lon, self.earthzl)
+        [x1, _] = GEO.wgs84_to_pix(lat, lon + 1, self.earthzl)
+        label = canvas.create_text(
+            x1 + 10, y0 + 4, anchor=NW, text="\n".join(lines), tags="details"
+        )
+        # Keep it in view: on the other side of the tile, or higher
+        box = canvas.bbox(label)
+        if box[2] + 6 > canvas.canvasx(canvas.winfo_width()):
+            canvas.move(label, x0 - x1 - 20 - (box[2] - box[0]), 0)
+        excess = box[3] + 6 - canvas.canvasy(canvas.winfo_height())
+        if excess > 0:
+            canvas.move(label, 0, -excess)
+        (x0, y0, x1, y1) = canvas.bbox(label)
+        canvas.create_rectangle(
+            x0 - 5, y0 - 3, x1 + 5, y1 + 3, fill="white", tags="details"
+        )
+        canvas.tag_raise(label)
+        canvas.tag_raise("minimap")
+
+    def draw_label(self, x, y, **options):
+        """Draw a text outlined in white, to be readable on the pattern of the
+        tiles and the names on the map. Return its items, the text first."""
+        create_text = self.canvas.create_text
+        outline = []
+        # Without a pattern to stand out from on OsX
+        if not OsX:
+            for dx, dy in ((-1, -1), (-1, 1), (1, -1), (1, 1)):
+                outline.append(
+                    create_text(x + dx, y + dy, fill="white", **options)
+                )
+        return [create_text(x, y, fill="black", **options)] + outline
 
     def _preview_existing_tiles_inner(self, dico_color):
         if self.dico_tiles_done:
             for tile in self.dico_tiles_done:
-                for objid in self.dico_tiles_done[tile][:2]:
+                for objid in self.dico_tiles_done[tile][:-1]:
                     self.canvas.delete(objid)
             self.dico_tiles_done = {}
+        self.incomplete = set()
         if not self.grouped:
-            for dir_name in os.listdir(self.working_dir):
+            for (lat, lon), dir_name in self.find_tiles().items():
                 if self._stop_event.is_set():
                     return
-                if "XP_" in dir_name:
-                    try:
-                        lat = int(dir_name.split("XP_")[1][:3])
-                        lon = int(dir_name.split("XP_")[1][3:7])
-                    except:
-                        continue
-                    # With the enlarged accepetance rule for directory name
-                    # there might be more than one tile for the same (lat,lon),
-                    # we skip all but the first encountered.
-                    if (lat, lon) in self.dico_tiles_done:
-                        continue
-                    [x0, y0] = GEO.wgs84_to_pix(lat + 1, lon, self.earthzl)
-                    [x1, y1] = GEO.wgs84_to_pix(lat, lon + 1, self.earthzl)
-                    if os.path.isfile(
+                build_dir = os.path.join(self.working_dir, dir_name)
+                (done, to_copy) = self.steps_state(build_dir, lat, lon)
+                has_dsf = "img" in done
+                [x0, y0] = GEO.wgs84_to_pix(lat + 1, lon, self.earthzl)
+                [x1, y1] = GEO.wgs84_to_pix(lat, lon + 1, self.earthzl)
+                color = "blue"
+                content = ""
+                try:
+                    tmpf = open(
                         os.path.join(
                             self.working_dir,
                             dir_name,
-                            "Earth nav data",
-                            FNAMES.long_latlon(lat, lon) + ".dsf",
+                            "Ortho4XP_"
+                            + FNAMES.short_latlon(lat, lon)
+                            + ".cfg",
+                        ),
+                        "r",
+                    )
+                    found_config = True
+                except:
+                    try:
+                        tmpf = open(
+                            os.path.join(
+                                self.working_dir,
+                                dir_name,
+                                "Ortho4XP.cfg",
+                            ),
+                            "r",
                         )
+                        found_config = True
+                    except:
+                        found_config = False
+                if found_config:
+                    prov = zl = ""
+                    zone_list_exists = False
+                    for line in tmpf.readlines():
+                        if line[:15] == "default_website":
+                            prov = line.strip().split("=")[1][:4]
+                        elif line[:10] == "default_zl":
+                            value = line[11:].strip()
+                            zl = int(value) if value.isdigit() else ""
+                        elif line[:9] == "zone_list" and len(line[10:]) > 3:
+                            zone_list_exists = True
+                            break
+                    tmpf.close()
+                    if not prov:
+                        prov = "?"
+                    if zl:
+                        color = dico_color.get(zl, "blue")
+                    else:
+                        zl = "?"
+                    if zone_list_exists:
+                        zl = str(zl) + "*"
+                    content = prov + "\n" + str(zl)
+                else:
+                    content = "?"
+                if not done and not found_config:
+                    continue
+                # Without a DSF: grey, and not filled when only settings exist
+                if not has_dsf:
+                    color = "gray" if done else ""
+                # Tiles closer to the equator are too short for the full label
+                font_size = "12"
+                if y1 - y0 < 60:
+                    content = content.replace("\n", " ")
+                    font_size = "8"
+                if len(done) == len(self.steps) and not to_copy:
+                    status = "\u2713"
+                    status_font = ("Helvetica", "14", "bold")
+                else:
+                    status = self.steps_text(done, to_copy)
+                    status_font = ("Helvetica", "7", "normal")
+                    self.incomplete.add((lat, lon))
+                self.dico_tiles_done[(lat, lon)] = (
+                    self.canvas.create_rectangle(
+                        x0,
+                        y0,
+                        x1,
+                        y1,
+                        fill=color,
+                        stipple="gray12",
+                        outline="black" if done else "gray50",
+                    )
+                    if not OsX
+                    else self.canvas.create_rectangle(
+                        x0, y0, x1, y1, outline="black" if has_dsf else "gray50"
+                    ),
+                    *self.draw_label(
+                        (x0 + x1) // 2,
+                        y0 + 1,
+                        anchor=N,
+                        justify=CENTER,
+                        text=content,
+                        font=("Helvetica", font_size, "normal"),
+                    ),
+                    *self.draw_label(
+                        (x0 + x1) // 2,
+                        y1 - 1,
+                        anchor=S,
+                        justify=CENTER,
+                        text=status,
+                        font=status_font,
+                        width=x1 - x0,
+                    ),
+                    dir_name,
+                )
+                link = os.path.join(
+                    CFG.custom_scenery_dir,
+                    "zOrtho4XP_" + FNAMES.short_latlon(lat, lon),
+                )
+                if has_dsf and os.path.isdir(link):
+                    if os.path.samefile(
+                        os.path.realpath(link),
+                        os.path.realpath(
+                            os.path.join(self.working_dir, dir_name)
+                        ),
                     ):
-                        color = "blue"
-                        content = ""
-                        try:
-                            tmpf = open(
-                                os.path.join(
-                                    self.working_dir,
-                                    dir_name,
-                                    "Ortho4XP_"
-                                    + FNAMES.short_latlon(lat, lon)
-                                    + ".cfg",
-                                ),
-                                "r",
+                        if not OsX:
+                            self.canvas.itemconfig(
+                                self.dico_tiles_done[(lat, lon)][0],
+                                stipple="gray50",
                             )
-                            found_config = True
-                        except:
-                            try:
-                                tmpf = open(
-                                    os.path.join(
-                                        self.working_dir,
-                                        dir_name,
-                                        "Ortho4XP.cfg",
-                                    ),
-                                    "r",
-                                )
-                                found_config = True
-                            except:
-                                found_config = False
-                        if found_config:
-                            prov = zl = ""
-                            zone_list_exists = False
-                            for line in tmpf.readlines():
-                                if line[:15] == "default_website":
-                                    prov = line.strip().split("=")[1][:4]
-                                elif line[:10] == "default_zl":
-                                    zl = int(line.strip().split("=")[1])
-                                elif line[:9] == "zone_list" and len(line[10:]) > 3:
-                                    zone_list_exists = True
-                                    break
-                            tmpf.close()
-                            if not prov:
-                                prov = "?"
-                            if zl:
-                                color = dico_color[zl]
-                            else:
-                                zl = "?"
-                            if zone_list_exists:
-                                zl = str(zl) + "*"
-                            content = prov + "\n" + str(zl)
                         else:
-                            content = "?"
-                        self.dico_tiles_done[(lat, lon)] = (
-                            self.canvas.create_rectangle(
-                                x0, y0, x1, y1, fill=color, stipple="gray12"
-                            )
-                            if not OsX
-                            else self.canvas.create_rectangle(
-                                x0, y0, x1, y1, outline="black"
-                            ),
-                            self.canvas.create_text(
-                                (x0 + x1) // 2,
-                                (y0 + y1) // 2,
-                                justify=CENTER,
-                                text=content,
-                                fill="black",
-                                font=("Helvetica", "12", "normal"),
-                            ),
-                            dir_name,
-                        )
-                        link = os.path.join(
-                            CFG.custom_scenery_dir,
-                            "zOrtho4XP_" + FNAMES.short_latlon(lat, lon),
-                        )
-                        if os.path.isdir(link):
-                            if os.path.samefile(
-                                os.path.realpath(link),
-                                os.path.realpath(
-                                    os.path.join(self.working_dir, dir_name)
+                            self.canvas.itemconfig(
+                                self.dico_tiles_done[(lat, lon)][1],
+                                font=(
+                                    "Helvetica",
+                                    "12",
+                                    "bold underline",
                                 ),
-                            ):
-                                if not OsX:
-                                    self.canvas.itemconfig(
-                                        self.dico_tiles_done[(lat, lon)][0],
-                                        stipple="gray50",
-                                    )
-                                else:
-                                    self.canvas.itemconfig(
-                                        self.dico_tiles_done[(lat, lon)][1],
-                                        font=(
-                                            "Helvetica",
-                                            "12",
-                                            "bold underline",
-                                        ),
-                                    )
+                            )
         elif self.grouped and os.path.isdir(
             os.path.join(self.working_dir, "Earth nav data")
         ):
@@ -2451,10 +2646,12 @@ class Ortho4XP_Earth_Preview(tk.Toplevel):
             )
             if (lat, lon) in self.dico_tiles_done:
                 self.remove_symlink(lat, lon)
-                for objid in self.dico_tiles_done[(lat, lon)][:2]:
+                for objid in self.dico_tiles_done[(lat, lon)][:-1]:
                     self.canvas.delete(objid)
                 del self.dico_tiles_done[(lat, lon)]
-                self.minimap.show_tiles(self.dico_tiles_done)
+                self.minimap.show_tiles(self.dico_tiles_done, self.incomplete)
+                if self.details_tile == (lat, lon):
+                    self.show_details(lat, lon)
             return True
         except FileNotFoundError:
             UI.vprint(
@@ -2529,6 +2726,11 @@ class Ortho4XP_Earth_Preview(tk.Toplevel):
         y = self.canvas.canvasy(event.y)
         (lat, lon) = [floor(t) for t in GEO.pix_to_wgs84(x, y, self.earthzl)]
         if (lat, lon) not in self.dico_tiles_done:
+            return
+        if not os.path.isfile(
+            FNAMES.dsf_file(self.build_dir(lat, lon), lat, lon)
+        ):
+            UI.vprint(1, "This tile has no DSF yet, nothing to link.")
             return
         if self.remove_symlink(lat, lon):
             return
