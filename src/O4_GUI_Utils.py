@@ -23,7 +23,7 @@ from tkinter import (
     filedialog,
 )
 import tkinter.ttk as ttk
-from PIL import Image, ImageTk
+from PIL import Image, ImageDraw, ImageTk
 from O4_Cfg_Vars import (
     cfg_vars,
     cfg_global_tile_vars,
@@ -1487,17 +1487,19 @@ def _load_airports(path):
 class Ortho4XP_Airports(tk.Frame):
     """Panel listing the airports of a tile, also shown as dots on the map.
 
-    It opens over the right side of the map, with a button in its corner."""
+    It opens to the right of the map, which shrinks to make room for it. The
+    button to do so is button_y pixels below the top while it is closed."""
 
     colors = {"airport": "yellow", "seaplane": "cyan", "heliport": "white"}
 
-    def __init__(self, parent, map_canvas, zoomlevel):
+    def __init__(self, parent, map_canvas, zoomlevel, button_y):
         tk.Frame.__init__(self, parent, border=4, bg="light green")
         self.columnconfigure(0, weight=1)
         self.rowconfigure(3, weight=1)
 
         self.map_canvas = map_canvas
         self.zoomlevel = zoomlevel
+        self.button_y = button_y
         self.airports = []
         self.is_open = False
         self.after_id = None
@@ -1513,7 +1515,12 @@ class Ortho4XP_Airports(tk.Frame):
             font="Helvetica 16 bold italic",
         ).grid(row=0, column=0, columnspan=2, sticky=W + E)
         tk.Label(
-            self, anchor=W, textvariable=self.status, bg="light green"
+            self,
+            anchor=W,
+            justify=LEFT,
+            wraplength=270,
+            textvariable=self.status,
+            bg="light green",
         ).grid(row=1, column=0, columnspan=2, padx=5, pady=5, sticky=W + E)
         tk.Checkbutton(
             self,
@@ -1531,18 +1538,29 @@ class Ortho4XP_Airports(tk.Frame):
         scrollbar.grid(row=3, column=1, padx=(0, 5), pady=5, sticky=N + S)
         self.listbox.config(yscrollcommand=scrollbar.set)
         self.listbox.bind("<<ListboxSelect>>", lambda event: self.draw())
-        self.button = ttk.Button(parent, text="\u25c0 Airports", command=self.toggle)
-        self.button.place(relx=1, x=-8, y=6, anchor=NE)
+        self.button = ttk.Button(parent, command=self.toggle)
+        self.place_button()
+
+    def place_button(self):
+        self.button.config(text="Close \u25b6" if self.is_open else "\u25c0 Airports")
+        self.button.place(
+            relx=1, x=-8, y=6 if self.is_open else self.button_y, anchor=NE
+        )
+        self.button.lift()
 
     def toggle(self):
         self.is_open = not self.is_open
+        # Take the width from the map, for the window to keep its size
+        self.update_idletasks()
+        width = self.winfo_reqwidth()
+        map_width = self.master.columnconfigure(0)["minsize"]
         if self.is_open:
-            self.place(relx=1, rely=0, relheight=1, anchor=NE)
-            self.button.config(text="Close \u25b6")
-            self.button.lift()
+            self.grid(row=0, column=1, sticky=N + S + E + W)
+            self.master.columnconfigure(0, minsize=map_width - width)
         else:
-            self.place_forget()
-            self.button.config(text="\u25c0 Airports")
+            self.grid_remove()
+            self.master.columnconfigure(0, minsize=map_width + width)
+        self.place_button()
         self.update_list()
 
     def show_tile(self, lat, lon):
@@ -1637,6 +1655,98 @@ class Ortho4XP_Airports(tk.Frame):
 
 
 ################################################################################
+class Ortho4XP_Minimap:
+    """World overview in the corner of the map, click or drag to move there.
+
+    It is drawn on the map's own canvas since widgets can't be transparent, so
+    it has to be put back in the corner each time the map moves."""
+
+    size = 256  # of the whole world, in pixels
+    top, bottom = 32, 180  # part shown, about 79N to 58S
+    height = bottom - top
+    opacity = 0.65
+    dot_color = (0, 0, 255, 140)
+
+    def __init__(self, canvas, zoomlevel, move_map):
+        self.canvas = canvas
+        self.zoomlevel = zoomlevel
+        self.scale = 2 ** zoomlevel
+        self.move_map = move_map
+        self.dragging = False
+        try:
+            with Image.open(
+                os.path.join(FNAMES.Utils_dir, "Earth", "Earth2_overview.jpg")
+            ) as image:
+                self.world = image.crop((0, self.top, self.size, self.bottom))
+            self.world.putalpha(int(255 * self.opacity))
+        except OSError as e:
+            _LOGGER.exception(e)
+            self.world = Image.new("RGBA", (self.size, self.height))
+        self.picture = canvas.create_image(0, 0, anchor=NW, tags="minimap")
+        self.show_tiles([])
+        self.border = canvas.create_rectangle(0, 0, 0, 0, tags="minimap")
+        self.view = canvas.create_rectangle(
+            0, 0, 0, 0, outline="red", width=2, tags="minimap"
+        )
+        # Get the clicks before the map does, to keep those on the minimap
+        tag = "Minimap" + str(canvas)
+        canvas.bindtags((tag,) + canvas.bindtags())
+        canvas.bind_class(tag, "<ButtonPress-1>", self.press)
+        canvas.bind_class(tag, "<B1-Motion>", self.drag)
+        canvas.bind("<Configure>", lambda event: self.update())
+
+    def show_tiles(self, tiles):
+        """Put a dot on each of the (lat, lon) tiles."""
+        dots = Image.new("RGBA", self.world.size)
+        draw = ImageDraw.Draw(dots)
+        for (lat, lon) in tiles:
+            (x, y) = GEO.wgs84_to_pix(lat + 0.5, lon + 0.5, self.zoomlevel)
+            x = int(x / self.scale)
+            y = int(y / self.scale) - self.top
+            draw.rectangle((x - 1, y - 1, x + 1, y + 1), fill=self.dot_color)
+        photo = ImageTk.PhotoImage(Image.alpha_composite(self.world, dots))
+        self.canvas.itemconfig(self.picture, image=photo)
+        self.photo = photo  # or it would be garbage collected
+
+    def press(self, event):
+        self.dragging = (
+            event.x >= self.canvas.winfo_width() - self.size
+            and event.y < self.height
+        )
+        return self.drag(event)
+
+    def drag(self, event):
+        if not self.dragging:
+            return None
+        x = event.x - (self.canvas.winfo_width() - self.size)
+        self.move_map(x * self.scale, (event.y + self.top) * self.scale)
+        return "break"
+
+    def update(self):
+        """Put the minimap back in the corner and show the visible area."""
+        canvas = self.canvas
+        (width, height) = (canvas.winfo_width(), canvas.winfo_height())
+        (map_x, map_y) = (canvas.canvasx(0), canvas.canvasy(0))
+        x0 = map_x + width - self.size
+        y0 = map_y
+        x1 = x0 + self.size - 1
+        y1 = y0 + self.height - 1
+        canvas.coords(self.picture, x0, y0)
+        canvas.coords(self.border, x0, y0, x1, y1)
+        view_x = x0 + map_x / self.scale
+        view_y = y0 + map_y / self.scale - self.top
+        # Stay on the minimap when the map is close to a pole
+        canvas.coords(
+            self.view,
+            view_x,
+            min(max(view_y, y0), y1),
+            view_x + width / self.scale,
+            min(max(view_y + height / self.scale, y0), y1),
+        )
+        canvas.tag_raise("minimap")
+
+
+################################################################################
 class Ortho4XP_Earth_Preview(tk.Toplevel):
 
     earthzl = 6
@@ -1681,6 +1791,8 @@ class Ortho4XP_Earth_Preview(tk.Toplevel):
         self.latlon = tk.StringVar()
         self._stop_event = threading.Event()
         self._preview_thread = None
+        self.rc_thread = None
+        self.redraw_id = None
         self.protocol("WM_DELETE_WINDOW", self.exit)
 
         # Frames
@@ -1790,8 +1902,11 @@ class Ortho4XP_Earth_Preview(tk.Toplevel):
 
         self.canvas = tk.Canvas(self.frame_right, bd=0)
         self.canvas.grid(row=0, column=0, sticky=N + S + E + W)
+        self.minimap = Ortho4XP_Minimap(
+            self.canvas, self.earthzl, self.move_map
+        )
         self.airports_panel = Ortho4XP_Airports(
-            self.frame_right, self.canvas, self.earthzl
+            self.frame_right, self.canvas, self.earthzl, self.minimap.height + 6
         )
 
         self.canvas.config(
@@ -2009,8 +2124,10 @@ class Ortho4XP_Earth_Preview(tk.Toplevel):
         }
         try:
             self._preview_existing_tiles_inner(dico_color)
-            # Keep the airports above the tiles just drawn
+            self.minimap.show_tiles(self.dico_tiles_done)
+            # Keep these above the tiles just drawn
             self.canvas.tag_raise("airports")
+            self.canvas.tag_raise("minimap")
         except tk.TclError:
             pass
 
@@ -2337,6 +2454,7 @@ class Ortho4XP_Earth_Preview(tk.Toplevel):
                 for objid in self.dico_tiles_done[(lat, lon)][:2]:
                     self.canvas.delete(objid)
                 del self.dico_tiles_done[(lat, lon)]
+                self.minimap.show_tiles(self.dico_tiles_done)
             return True
         except FileNotFoundError:
             UI.vprint(
@@ -2480,7 +2598,23 @@ class Ortho4XP_Earth_Preview(tk.Toplevel):
         self.redraw_canvas()
         return
 
+    def move_map(self, x, y):
+        """Center the map on x, y."""
+        x0 = x - self.canvas.winfo_width() / 2
+        y0 = y - self.canvas.winfo_height() / 2
+        self.canvas.xview_moveto(x0 / self.resolution)
+        self.canvas.yview_moveto(y0 / self.resolution)
+        self.redraw_canvas()
+
     def redraw_canvas(self):
+        self.minimap.update()
+        if self.redraw_id:
+            self.after_cancel(self.redraw_id)
+            self.redraw_id = None
+        if self.rc_thread and self.rc_thread.is_alive():
+            # Two at once would mix up their images, try again when it's done
+            self.redraw_id = self.after(50, self.redraw_canvas)
+            return
         x0 = self.canvas.canvasx(0)
         y0 = self.canvas.canvasy(0)
         if x0 < 0:
@@ -2589,5 +2723,7 @@ class Ortho4XP_Earth_Preview(tk.Toplevel):
         return
 
     def exit(self):
+        if self.redraw_id:
+            self.after_cancel(self.redraw_id)
         self._stop_event.set()
         self.destroy()
