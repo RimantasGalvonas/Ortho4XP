@@ -12,6 +12,7 @@ from tkinter import (
     S,
     E,
     W,
+    NE,
     NW,
     ALL,
     END,
@@ -1413,6 +1414,229 @@ class Ortho4XP_Custom_ZL(tk.Toplevel):
         return
 
 ################################################################################
+# Airports by tile, {(lat, lon): [(kind, code, name, lat, lon), ...]}, for each
+# apt.dat read so far. None while it is being read, a string if that failed.
+_airports_cache = {}
+
+
+def find_apt_dat():
+    """Path of X-Plane's default apt.dat (XP12, then XP11), or None."""
+    if not CFG.custom_scenery_dir:
+        return None
+    xplane_dir = os.path.dirname(os.path.normpath(CFG.custom_scenery_dir))
+    for folder in (
+        os.path.join("Global Scenery", "Global Airports"),
+        os.path.join("Custom Scenery", "Global Airports"),
+        os.path.join("Resources", "default scenery", "default apt dat"),
+    ):
+        path = os.path.join(xplane_dir, folder, "Earth nav data", "apt.dat")
+        if os.path.isfile(path):
+            return path
+    return None
+
+
+def read_apt_dat(path):
+    """Read all airports, each located at the middle of its first runway."""
+    kinds = {b"1": "airport", b"16": "seaplane", b"17": "heliport"}
+    # Columns of the coordinates of both ends of a runway, water runway, helipad
+    columns = {
+        b"100": (9, 10, 18, 19),
+        b"101": (4, 5, 7, 8),
+        b"102": (2, 3, 2, 3),
+    }
+    tiles = {}
+    header = None
+    with open(path, "rb") as f:
+        for line in f:
+            # Cheap test first, the file has millions of other lines
+            if line[:1] != b"1":
+                continue
+            row = line.split(None, 1)[0]
+            if row in kinds:
+                items = line.decode("utf-8", "replace").split(None, 5)
+                if len(items) < 5:
+                    header = None
+                    continue
+                name = items[5].strip() if len(items) > 5 else ""
+                header = (kinds[row], items[4], name)
+            elif header and row in columns:
+                items = line.split()
+                try:
+                    lat0, lon0, lat1, lon1 = [
+                        float(items[i]) for i in columns[row]
+                    ]
+                except (ValueError, IndexError):
+                    continue
+                lat, lon = (lat0 + lat1) / 2, (lon0 + lon1) / 2
+                tiles.setdefault((floor(lat), floor(lon)), []).append(
+                    header + (lat, lon)
+                )
+                header = None
+    return tiles
+
+
+def _load_airports(path):
+    try:
+        _airports_cache[path] = read_apt_dat(path)
+    except Exception as e:
+        _LOGGER.exception(e)
+        _airports_cache[path] = "Could not read " + path
+
+
+################################################################################
+class Ortho4XP_Airports(tk.Frame):
+    """Panel listing the airports of a tile, also shown as dots on the map.
+
+    It opens over the right side of the map, with a button in its corner."""
+
+    colors = {"airport": "yellow", "seaplane": "cyan", "heliport": "white"}
+
+    def __init__(self, parent, map_canvas, zoomlevel):
+        tk.Frame.__init__(self, parent, border=4, bg="light green")
+        self.columnconfigure(0, weight=1)
+        self.rowconfigure(3, weight=1)
+
+        self.map_canvas = map_canvas
+        self.zoomlevel = zoomlevel
+        self.airports = []
+        self.is_open = False
+        self.after_id = None
+        self.status = tk.StringVar()
+        self.heliports = tk.IntVar()
+
+        tk.Label(
+            self,
+            anchor=W,
+            text="Airports",
+            fg="light green",
+            bg="dark green",
+            font="Helvetica 16 bold italic",
+        ).grid(row=0, column=0, columnspan=2, sticky=W + E)
+        tk.Label(
+            self, anchor=W, textvariable=self.status, bg="light green"
+        ).grid(row=1, column=0, columnspan=2, padx=5, pady=5, sticky=W + E)
+        tk.Checkbutton(
+            self,
+            text="Show heliports",
+            anchor=W,
+            variable=self.heliports,
+            command=self.update_list,
+            bg="light green",
+            activebackground="light green",
+            highlightthickness=0,
+        ).grid(row=2, column=0, columnspan=2, padx=5, pady=5, sticky=W + E)
+        self.listbox = tk.Listbox(self, width=34, exportselection=False)
+        self.listbox.grid(row=3, column=0, padx=(5, 0), pady=5, sticky=N + S + E + W)
+        scrollbar = ttk.Scrollbar(self, command=self.listbox.yview)
+        scrollbar.grid(row=3, column=1, padx=(0, 5), pady=5, sticky=N + S)
+        self.listbox.config(yscrollcommand=scrollbar.set)
+        self.listbox.bind("<<ListboxSelect>>", lambda event: self.draw())
+        self.button = ttk.Button(parent, text="\u25c0 Airports", command=self.toggle)
+        self.button.place(relx=1, x=-8, y=6, anchor=NE)
+
+    def toggle(self):
+        self.is_open = not self.is_open
+        if self.is_open:
+            self.place(relx=1, rely=0, relheight=1, anchor=NE)
+            self.button.config(text="Close \u25b6")
+            self.button.lift()
+        else:
+            self.place_forget()
+            self.button.config(text="\u25c0 Airports")
+        self.update_list()
+
+    def show_tile(self, lat, lon):
+        self.lat = lat
+        self.lon = lon
+        self.update_list()
+
+    def update_list(self):
+        """Fill the list, or wait for the airports to be read."""
+        if self.after_id:
+            self.after_cancel(self.after_id)
+            self.after_id = None
+        self.airports = []
+        if not self.is_open:
+            self.draw()
+            return
+        path = find_apt_dat()
+        if path and path not in _airports_cache:
+            _airports_cache[path] = None
+            threading.Thread(
+                target=_load_airports, args=[path], daemon=True
+            ).start()
+        tiles = _airports_cache.get(path)
+        if not path:
+            self.status.set("Set custom_scenery_dir first")
+        elif tiles is None:
+            self.status.set("Reading airports...")
+            self.after_id = self.after(200, self.update_list)
+        elif isinstance(tiles, str):
+            self.status.set(tiles)
+        else:
+            found = tiles.get((self.lat, self.lon), [])
+            self.airports = sorted(
+                (
+                    a
+                    for a in found
+                    if self.heliports.get() or a[0] != "heliport"
+                ),
+                key=lambda a: a[1],
+            )
+            self.status.set(
+                f"{FNAMES.short_latlon(self.lat, self.lon)}: "
+                f"{len(self.airports)} of {len(found)} shown"
+            )
+        self.listbox.delete(0, END)
+        for (_, code, name, _, _) in self.airports:
+            self.listbox.insert(END, f"{code:<8}{name}")
+        self.draw()
+
+    def draw(self):
+        """Draw the dots on the map, the selected one bigger and labelled."""
+        canvas = self.map_canvas
+        canvas.delete("airports")
+        if not self.airports:
+            return
+        selection = self.listbox.curselection()
+        selected = selection[0] if selection else None
+        for (index, (kind, _, _, lat, lon)) in enumerate(self.airports):
+            if index != selected:
+                self.draw_dot(lat, lon, 2, self.colors[kind])
+        if selected is None:
+            return
+        (_, code, name, lat, lon) = self.airports[selected]
+        (x, y) = self.draw_dot(lat, lon, 5, "red")
+        label = canvas.create_text(
+            x + 14, y, anchor=W, text=code + "\n" + name, tags="airports"
+        )
+        (x0, y0, x1, y1) = canvas.bbox(label)
+        canvas.create_rectangle(
+            x0 - 3, y0 - 1, x1 + 3, y1 + 1, fill="white", tags="airports"
+        )
+        canvas.tag_raise(label)
+
+    def draw_dot(self, lat, lon, radius, color):
+        (x, y) = GEO.wgs84_to_pix(lat, lon, self.zoomlevel)
+        self.map_canvas.create_oval(
+            x - radius,
+            y - radius,
+            x + radius,
+            y + radius,
+            fill=color,
+            outline="black",
+            tags="airports",
+        )
+        return (x, y)
+
+    def destroy(self):
+        if self.after_id:
+            self.after_cancel(self.after_id)
+            self.after_id = None
+        tk.Frame.destroy(self)
+
+
+################################################################################
 class Ortho4XP_Earth_Preview(tk.Toplevel):
 
     earthzl = 6
@@ -1566,6 +1790,9 @@ class Ortho4XP_Earth_Preview(tk.Toplevel):
 
         self.canvas = tk.Canvas(self.frame_right, bd=0)
         self.canvas.grid(row=0, column=0, sticky=N + S + E + W)
+        self.airports_panel = Ortho4XP_Airports(
+            self.frame_right, self.canvas, self.earthzl
+        )
 
         self.canvas.config(
             scrollregion=(
@@ -1594,6 +1821,8 @@ class Ortho4XP_Earth_Preview(tk.Toplevel):
         self.canvas.bind("<Control-ButtonPress-1>", self.toggle_to_custom)
         self.canvas.bind("o", self.add_overlay_symlink)
         self.canvas.focus_set()
+        # The airports list takes the focus when clicked, "o" needs it back
+        self.canvas.bind("<Enter>", lambda event: self.canvas.focus_set())
         self.draw_canvas(self.nx0, self.ny0)
         self.active_lat = lat
         self.active_lon = lon
@@ -1607,6 +1836,7 @@ class Ortho4XP_Earth_Preview(tk.Toplevel):
         self.active_tile = self.canvas.create_rectangle(
             x0, y0, x1, y1, fill="", outline="yellow", width=3
         )
+        self.airports_panel.show_tile(lat, lon)
         self.threaded_preview()
         return
 
@@ -1779,6 +2009,8 @@ class Ortho4XP_Earth_Preview(tk.Toplevel):
         }
         try:
             self._preview_existing_tiles_inner(dico_color)
+            # Keep the airports above the tiles just drawn
+            self.canvas.tag_raise("airports")
         except tk.TclError:
             pass
 
@@ -2170,6 +2402,7 @@ class Ortho4XP_Earth_Preview(tk.Toplevel):
         self.parent.lat.set(lat)
         self.parent.lon.set(lon)
         self.parent.load_tile_cfg(lat, lon)
+        self.airports_panel.show_tile(lat, lon)
         return
 
     def toggle_to_custom(self, event: tk.Event) -> None:
